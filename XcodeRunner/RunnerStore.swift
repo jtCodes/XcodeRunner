@@ -21,7 +21,7 @@ final class RunnerStore: ObservableObject {
     @Published private(set) var gitBranches: [UUID: String] = [:]
     @Published var scanErrors: [UUID: String] = [:]
     @Published private(set) var statuses: [UUID: RunStatus] = [:]
-    @Published var logs: [UUID: String] = [:]
+    @Published var logs: [UUID: ConsoleLog] = [:]
     @Published private(set) var runIDs: [UUID: UUID] = [:]
     @Published var consoles: [UUID: AppConsoleSession] = [:]
     @Published private(set) var appStates: [UUID: AppExecutionState] = [:]
@@ -347,8 +347,7 @@ final class RunnerStore: ObservableObject {
         launchingConsole?.stop()
     }
     private func append(_ text: String, to id: UUID) {
-        logs[id, default: ""] += text
-        if logs[id, default: ""].count > 250_000 { logs[id] = String(logs[id, default: ""].suffix(200_000)) }
+        logs[id, default: ConsoleLog()].append(text)
     }
     private func start(_ project: TrackedProject, launchOnly: Bool, archiving: Bool = false) {
         activeID = project.id; cancelRequested = false
@@ -362,7 +361,8 @@ final class RunnerStore: ObservableObject {
             activity: archiving ? "Reading archive version" : launchOnly ? "Preparing launch" : "Reading Git changes",
             launchOnly: launchOnly, archiving: archiving, target: target)
         diagnostics[project.id] = []
-        logs[project.id] = "\(project.name) · \(project.scheme) · \(project.configuration)\n\(Date().formatted())\n\n"
+        logs[project.id] = ConsoleLog()
+        append("\(project.name) · \(project.scheme) · \(project.configuration)\n\(Date().formatted())\n\n", to: project.id)
         let runner = CommandRunner(); command = runner
         Task {
             defer {

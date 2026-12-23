@@ -548,6 +548,20 @@ struct RegressionChecks {
         issuesParser.finish()
         try require(issuesParser.diagnostics.count == 2 && issuesParser.progress.warnings == 1 && issuesParser.progress.errors == 1, "Chunked and unterminated diagnostics are deduplicated, with matching issue counts")
 
+        var log = ConsoleLog()
+        let received = Date(timeIntervalSince1970: 1_700_000_000)
+        log.append("Loading 🐱", receivedAt: received)
+        let originalTime = log.formatted.prefix(14)
+        log.append("…\n\n2026-12-23 16:39:", receivedAt: received.addingTimeInterval(1))
+        log.append("22.039258-0500 ANIGO[42:10] Ready\n12:34:56 Done")
+        try require(log.formatted == originalTime + "Loading 🐱…\n\n16:39:22.039  ANIGO[42:10] Ready\n12:34:56.000  Done",
+                    "Split lines retain their arrival time, use source timestamps once and keep blank lines empty")
+        try require(log.raw.contains("2026-12-23 16:39:22.039258-0500"), "Copy All retains the original timestamp")
+        log.append("\n" + String(repeating: "row\n", count: 64_000) + "last")
+        try require(log.raw.count == 200_000 && log.formatted.hasSuffix("  last") &&
+                    log.raw.filter { $0 == "\n" }.count == log.formatted.filter { $0 == "\n" }.count,
+                    "Trimming keeps the raw and timestamped log buffers aligned")
+
         let appendUpdate = ConsoleTextUpdate.between("old\n", and: "old\nnew 🐱\n")
         try require(!appendUpdate.replacesAll && appendUpdate.removedPrefix == 0 && appendUpdate.appended == "new 🐱\n", "Live output appends without rebuilding existing text")
         let retained = String(repeating: "retained 🐱 line\n", count: 100)

@@ -57,7 +57,8 @@ final class AppConsoleSession: ObservableObject, Identifiable {
         if launched { return .running }
         return isRunning ? .starting : .unknown
     }
-    @Published private(set) var text = ""
+    @Published private(set) var log = ConsoleLog()
+    var text: String { log.raw }
     @Published private(set) var status = "Connecting…"
     @Published private(set) var isRunning = false
     @Published private(set) var launched = false
@@ -142,7 +143,7 @@ final class AppConsoleSession: ObservableObject, Identifiable {
     }
     func stopAndWait() async { stop(); await operation?.value }
     func clear() {
-        text = ""
+        log = ConsoleLog()
     }
     private func receive() {
         let chunk = buffer.drain()
@@ -155,8 +156,7 @@ final class AppConsoleSession: ObservableObject, Identifiable {
         }
     }
     private func append(_ chunk: String) {
-        text += chunk.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-        if text.count > 250_000 { text = String(text.suffix(200_000)) }
+        log.append(chunk)
     }
 }
 

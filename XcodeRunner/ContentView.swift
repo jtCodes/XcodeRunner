@@ -224,7 +224,7 @@ struct ContentView: View {
                         changeList(project)
                     }.padding(16)
                 }
-                ProjectOutputView(store: store, projectID: project.id,
+                ProjectOutputView(store: store, projectID: project.id, width: geometry.size.width,
                     maximumContentHeight: max(120, geometry.size.height - 230))
                     .background(Color(nsColor: .windowBackgroundColor))
             }

@@ -4,20 +4,13 @@ import AppKit
 struct RunIssuesView: View {
     let issues: [BuildDiagnostic]
     let rootPath: String
-    @Binding var filter: DiagnosticFilter
+    let filter: DiagnosticFilter
     @State private var selectedIssue: BuildDiagnostic?
     private var filtered: [BuildDiagnostic] {
         issues.filter { filter == .all || ($0.severity == .error ? filter == .errors : filter == .warnings) }
     }
     var body: some View {
         VStack(spacing: 0) {
-            HStack {
-                Picker("Issues", selection: $filter) {
-                    ForEach(DiagnosticFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                }.labelsHidden().pickerStyle(.segmented).frame(width: 240)
-                Spacer()
-                Text("\(filtered.count) issues").font(.caption).foregroundStyle(.secondary)
-            }.padding(.horizontal, 20).frame(height: 32)
             if filtered.isEmpty {
                 Text(issues.isEmpty ? "No warnings or errors from this run." : "No \(filter.rawValue.lowercased()) in this run.")
                     .font(.callout).foregroundStyle(.secondary).frame(maxWidth: .infinity, maxHeight: .infinity)

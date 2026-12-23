@@ -4,7 +4,10 @@ import AppKit
 struct ProjectOutputView: View {
     @ObservedObject var store: RunnerStore
     let projectID: UUID
-    @State private var tab = "build"
+    let width: CGFloat
+    @State private var tab: OutputTab = .build
+    @State private var buildLogs = LogDisplay()
+    @State private var consoleLogs = LogDisplay()
     @AppStorage("XcodeRunner.outputVisible") private var expanded = true
     @AppStorage("XcodeRunner.outputHeight") private var savedHeight = 270.0
     let maximumContentHeight: CGFloat
@@ -20,43 +23,18 @@ struct ProjectOutputView: View {
     var body: some View {
         VStack(spacing: 0) {
             resizeHandle
-            HStack(spacing: 8) {
-                ViewThatFits(in: .horizontal) {
-                    outputTabs.pickerStyle(.segmented).frame(width: 360)
-                    outputTabs.pickerStyle(.menu).frame(width: 145)
+            outputBar
+            Divider()
+            // Keep each native scroll view mounted so switching tabs preserves
+            // its exact offset, including positions partway through wrapped lines.
+            ZStack {
+                ForEach(OutputTab.allCases, id: \.self) { item in
+                    output(for: item)
+                        .opacity(tab == item ? 1 : 0)
+                        .allowsHitTesting(tab == item)
+                        .accessibilityHidden(tab != item)
                 }
-                Spacer(minLength: 0)
-                Label(store.gitBranches[projectID] ?? "—", systemImage: "arrow.triangle.branch")
-                    .font(.caption).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle)
-                    .frame(width: 90, alignment: .trailing)
-                    .opacity(store.gitBranches[projectID] == nil ? 0 : 1)
-                    .help(store.gitBranches[projectID].map { "Git branch: " + $0 } ?? "Git branch unavailable")
-                    .accessibilityHidden(store.gitBranches[projectID] == nil)
-                Button { expanded.toggle() } label: {
-                    Image(systemName: "rectangle.bottomthird.inset.filled")
-                        .foregroundStyle(expanded ? Color.accentColor : Color.secondary)
-                        .frame(width: 24, height: 24).contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .help(expanded ? "Collapse output (⇧⌘Y)" : "Expand output (⇧⌘Y)")
-                .accessibilityLabel(expanded ? "Collapse output" : "Expand output")
-            }.padding(.horizontal, 12).padding(.vertical, 6)
-                Group {
-                    if tab == "issues" {
-                        RunIssuesView(issues: store.diagnostics[projectID] ?? [],
-                            rootPath: store.projects.first { $0.id == projectID }?.rootPath ?? "",
-                            filter: $issueFilter)
-                    } else if tab == "console" {
-                        if let console = store.consoles[projectID] {
-                            LiveConsoleView(console: console).id(console.id)
-                        } else {
-                            Text("Run the app to connect its live console.")
-                                .font(.callout).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        }
-                    } else { buildOutput }
-                }
+            }
                 .frame(height: max(120, displayedHeight))
                 .frame(height: displayedHeight, alignment: .top)
                 .clipped()
@@ -67,34 +45,153 @@ struct ProjectOutputView: View {
         .onChange(of: store.outputNavigation?.id) { _, _ in
             guard let request = store.outputNavigation, request.projectID == projectID else { return }
             switch request.destination {
-            case .build: tab = "build"
-            case .console: tab = "console"
-            case .issues(let filter): issueFilter = filter; tab = "issues"
+            case .build: tab = .build
+            case .console: tab = .console
+            case .issues(let filter): issueFilter = filter; tab = .issues
             }
             expanded = true
         }
         .onAppear {
             if store.statuses[projectID] == .failed, store.diagnostics[projectID]?.isEmpty == false {
-                issueFilter = .errors; tab = "issues"
-            } else if store.consoles[projectID] != nil && store.activeID != projectID { tab = "console" }
+                issueFilter = .errors; tab = .issues
+            } else if store.consoles[projectID] != nil && store.activeID != projectID { tab = .console }
         }
         .onChange(of: store.consoles[projectID]?.id) { _, id in
-            if id != nil { tab = "console" }
+            consoleLogs = LogDisplay()
+            if id != nil { tab = .console }
         }
+        .onChange(of: store.runIDs[projectID]) { _, _ in buildLogs = LogDisplay() }
         .onChange(of: store.activeID) { _, active in
-            if active == projectID { tab = "build" }
+            if active == projectID { tab = .build }
         }
     }
-    private var outputTabs: some View {
-        Picker("Output", selection: Binding(get: { tab }, set: { tab = $0; expanded = true })) {
-            Text("Build Output").tag("build")
-            Text("App Console").tag("console")
-            Text("Issues (\(store.diagnostics[projectID]?.count ?? 0))").tag("issues")
-        }.labelsHidden()
+
+    private enum OutputTab: String, CaseIterable {
+        case build = "Build", console = "Console", issues = "Issues"
+
+        var symbol: String {
+            switch self {
+            case .build: return "hammer"
+            case .console: return "terminal"
+            case .issues: return "exclamationmark.triangle"
+            }
+        }
+    }
+
+    private var issues: [BuildDiagnostic] { store.diagnostics[projectID] ?? [] }
+    private var console: AppConsoleSession? { store.consoles[projectID] }
+
+    private var outputBar: some View {
+        HStack(spacing: width < 520 ? 4 : 8) {
+            HStack(spacing: 2) {
+                ForEach(OutputTab.allCases, id: \.self) { item in
+                    tabButton(item)
+                }
+            }
+            .fixedSize()
+            if tab != .issues { logStatus }
+            Spacer(minLength: 0)
+            if let branch = store.gitBranches[projectID], width >= 820 || (!expanded && width >= 480) {
+                Label(branch, systemImage: "arrow.triangle.branch")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: 124, alignment: .trailing)
+                    .layoutPriority(-1).help("Git branch: " + branch)
+            }
+            if expanded {
+                if tab == .issues {
+                    Picker("Show issues", selection: $issueFilter) {
+                        ForEach(DiagnosticFilter.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                    }
+                    .labelsHidden().pickerStyle(.menu).controlSize(.small).frame(width: 110)
+                } else if tab == .build || console != nil {
+                    LogControls(display: tab == .build ? $buildLogs : $consoleLogs,
+                                log: { (tab == .build ? store.logs[projectID] : console?.log) ?? ConsoleLog() },
+                                console: tab == .console ? console : nil)
+                }
+            }
+            Divider().frame(height: 14)
+            Button { expanded.toggle() } label: {
+                Image(systemName: expanded ? "chevron.down" : "chevron.up")
+                    .font(.caption.weight(.semibold))
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).modifier(ProjectControlHover())
+            .help(expanded ? "Collapse output (⇧⌘Y)" : "Expand output (⇧⌘Y)")
+            .accessibilityLabel(expanded ? "Collapse output" : "Expand output")
+        }
+        .lineLimit(1)
+        .padding(.horizontal, width < 520 ? 8 : 12)
+        .frame(height: 34)
+    }
+
+    private func tabButton(_ item: OutputTab) -> some View {
+        let selected = tab == item
+        let title = item == .issues ? "Issues (\(issues.count))" : item.rawValue
+        return Button {
+            tab = item
+            expanded = true
+        } label: {
+            HStack(spacing: 5) {
+                Image(systemName: item.symbol).frame(width: 14)
+                if width >= 520 { Text(item.rawValue) }
+                if item == .issues && !issues.isEmpty && width >= 350 {
+                    Text(issues.count > 999 ? "999+" : "\(issues.count)").font(.caption2.monospacedDigit())
+                        .padding(.horizontal, 5).padding(.vertical, 1)
+                        .background(.quaternary, in: Capsule())
+                }
+            }
+            .font(.callout.weight(.medium))
+            .foregroundStyle(selected ? Color.primary : .secondary)
+            .padding(.horizontal, width < 520 ? 6 : 8)
+            .frame(height: 26).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain).modifier(ProjectControlHover())
+        .frame(height: 34)
+        .overlay(alignment: .bottom) {
+            Capsule().fill(Color.accentColor).frame(height: 2).opacity(selected ? 1 : 0)
+        }
+        .help(title).accessibilityLabel(title)
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    @ViewBuilder private var logStatus: some View {
+        let paused = tab == .console ? !consoleLogs.following : !buildLogs.following
+        let live = tab == .console ? store.appStates[projectID] == .running : store.activeID == projectID
+        let status = paused ? "Paused" : tab == .console ? console?.status : live ? "Active" : nil
+        if let status {
+            HStack(spacing: 5) {
+                Circle().frame(width: 6, height: 6)
+                if width >= 615 { Text(status).truncationMode(.tail).frame(maxWidth: 86, alignment: .leading) }
+            }
+            .font(.caption.weight(.medium))
+            .foregroundStyle(paused ? Color.orange : live ? .green : .secondary)
+            .help(status).accessibilityElement(children: .ignore).accessibilityLabel(status)
+        }
+    }
+
+    @ViewBuilder private func output(for item: OutputTab) -> some View {
+        switch item {
+        case .issues:
+            RunIssuesView(issues: issues, rootPath: store.projects.first { $0.id == projectID }?.rootPath ?? "",
+                          filter: issueFilter)
+        case .console:
+            if let console {
+                LiveConsoleView(console: console, display: $consoleLogs).id(console.id)
+            } else {
+                Text("Run the app to connect its live console.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        case .build:
+            LogOutputView(log: store.logs[projectID] ?? ConsoleLog(), status: "Build and deployment logs",
+                          placeholder: "Press ⌘R to start a build.", display: $buildLogs)
+                .id(store.runIDs[projectID])
+        }
     }
 
     private var resizeHandle: some View {
-        Rectangle().fill(Color(nsColor: .separatorColor).opacity(0.3))
+        Rectangle().fill(Color.clear)
             .frame(height: 6)
             .overlay(Rectangle().fill(Color(nsColor: .separatorColor)).frame(height: 1), alignment: .top)
             .contentShape(Rectangle())
@@ -143,18 +240,14 @@ struct ProjectOutputView: View {
                 }
             }
     }
-
-    private var buildOutput: some View {
-        LogOutputView(text: store.logs[projectID] ?? "", status: "Build & deployment logs", symbol: "hammer",
-            live: store.activeID == projectID, placeholder: "Build and deployment output will appear here.\nPress Run or ⌘R to begin.")
-            .id(store.runIDs[projectID])
-    }
 }
 
 private struct LiveConsoleView: View {
     @ObservedObject var console: AppConsoleSession
+    @Binding var display: LogDisplay
+
     var body: some View {
-        LogOutputView(text: console.text, status: console.status, symbol: console.isRunning ? "waveform" : "circle",
-            live: console.isRunning, placeholder: "Waiting for app output…", clear: console.clear, disconnect: console.stop)
+        LogOutputView(log: console.log, status: console.status,
+                      placeholder: console.isRunning ? "Waiting for app output…" : console.status, display: $display)
     }
 }
