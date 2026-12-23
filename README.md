@@ -4,6 +4,8 @@
 
 A lightweight native Mac companion for developers working with Codex, Cursor, VS Code, or another editor. Follow the code changes your AI tool makes, decide when to build, and validate the results on an iPhone, iPad, or simulator.
 
+![XcodeRunner showing an app running on an iPad, with CPU and memory usage, build progress, and live console logs](docs/xcoderunner.png)
+
 ## Is it for you?
 
 Try XcodeRunner if your project already builds in Xcode and you want to stay in control of AI-driven development without keeping the full IDE running. Keep more headroom for your editor and AI tools while reviewing changes and manually testing your app.
