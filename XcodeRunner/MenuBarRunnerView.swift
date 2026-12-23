@@ -42,26 +42,42 @@ struct MenuBarRunnerView: View {
                             ForEach(store.destinations.filter { $0.kind == .simulator }) { Text($0.label + " · " + $0.detail).tag($0.id) }
                         }
                     }.disabled(store.activeID == project.id || store.queue.contains(project.id))
-                    ProjectToolbarStatus(store: store, project: project)
                     HStack {
-                        if store.activeID == project.id {
-                            Button("Stop", systemImage: "stop.fill") { store.stop() }
-                        } else if store.queue.contains(project.id) {
-                            Button("Unqueue", systemImage: "xmark") { store.unqueue(project.id) }
+                        let status = store.status(for: project)
+                        if status.showsAppState {
+                            Label(status.rawValue, systemImage: status.symbol)
+                                .font(.caption.weight(.semibold)).foregroundStyle(status.tint)
                         } else {
-                            Button(store.activeID == nil ? "Run" : "Queue Run", systemImage: "play.fill") { store.enqueue(project.id) }
-                                .buttonStyle(.borderedProminent).disabled(!store.canRun(project))
-                            Button("Launch Again") { store.launchAgain(project) }
-                                .disabled(store.activeID != nil || !store.canLaunch(project))
+                            Text(status.rawValue).font(.caption.weight(.semibold))
                         }
+                        if store.activeID == project.id, let progress = store.buildProgress[project.id] {
+                            TimelineView(.periodic(from: progress.startedAt, by: 1)) { context in
+                                Text(progress.elapsed(at: context.date)).font(.caption.monospacedDigit())
+                            }
+                        }
+                        Spacer(minLength: 0)
+                        if !status.showsAppState {
+                            ProjectAppStatus(store: store, project: project, compact: true)
+                        }
+                    }
+                    HStack {
+                        let stop = store.stopAction(for: project)
+                        Button(store.activeID == nil || store.activeID == project.id ? "Run" : "Queue Run",
+                               systemImage: "play.fill") { store.enqueue(project.id) }
+                            .buttonStyle(.borderedProminent).disabled(!store.canRun(project))
+                        Button(stop == .unqueue ? "Unqueue" : "Stop", systemImage: "stop.fill") { store.stop(project) }
+                            .disabled(stop == nil).help(stop?.rawValue ?? "Stop")
+                        Button("Launch Again") { store.launchAgain(project) }
+                            .disabled(store.activeID != nil || !store.canLaunch(project))
                         Spacer()
                     }
                 }
                 if let active = store.projects.first(where: { $0.id == store.activeID }), active.id != store.selection {
                     HStack {
-                        Text("\(active.name): \(store.statuses[active.id] ?? "Running")").font(.caption).lineLimit(2)
+                        Text("\(active.name): \(store.status(for: active).rawValue)").font(.caption).lineLimit(2)
                         Spacer()
-                        Button("Stop") { store.stop() }
+                        Button("Stop") { store.stop(active) }
+                            .disabled(store.stopAction(for: active) == nil)
                     }
                 }
                 if !store.queue.isEmpty { Text("\(store.queue.count) queued").font(.caption).foregroundStyle(.secondary) }

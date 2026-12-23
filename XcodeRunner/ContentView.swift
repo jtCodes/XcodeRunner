@@ -27,20 +27,34 @@ struct ContentView: View {
         .navigationTitle("XcodeRunner")
         .frame(minWidth: 980, minHeight: 680)
         .toolbar {
-            ToolbarItem(placement: .navigation) {
-                if let project = store.selected { toolbarRunControls(project) }
+            ToolbarItemGroup(placement: .navigation) {
+                if let project = store.selected {
+                    let run = store.activeID == nil || store.activeID == project.id ? "Run" : "Queue Run"
+                    let stop = store.stopAction(for: project)
+                    Button(run, systemImage: "play.fill") { store.enqueue(project.id) }
+                        .labelStyle(.iconOnly)
+                        .disabled(!store.canRun(project))
+                        .help(run + " (⌘R)")
+                        .contextMenu { RunActionsMenu(store: store, project: project) }
+                    Button(stop?.rawValue ?? "Stop", systemImage: "stop.fill") { store.stop(project) }
+                        .labelStyle(.iconOnly)
+                        .disabled(stop == nil)
+                        .help((stop?.rawValue ?? "Stop") + " (⌘.)")
+                }
             }
             ToolbarItem(placement: .principal) {
                 if let project = store.selected {
-                    HStack(spacing: 14) {
+                    HStack(spacing: 0) {
                         destinationPicker(project)
-                        ProjectToolbarStatus(store: store, project: project)
+                        Divider().frame(height: 16)
+                        ProjectAppStatus(store: store, project: project)
+                            .frame(width: 108, alignment: .leading)
+                            .padding(.leading, 12)
                     }
-                    .padding(.horizontal, 14)
-                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 6)
+                    .fixedSize()
                 }
             }
-
         }
         .onChange(of: store.selection) { _, _ in reviewVisible = false; reviewChange = nil }
         .sheet(item: $store.pendingImport) { review in
@@ -54,6 +68,14 @@ struct ContentView: View {
 
     private var sidebar: some View {
         VStack(spacing: 0) {
+            Text("XcodeRunner")
+                .font(.title3.weight(.semibold))
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 16)
+                .padding(.top, 8)
+                .accessibilityAddTraits(.isHeader)
+
             List(selection: $selectedProjectIDs) {
                 Section("Projects · \(store.projects.count)") {
                     ForEach(store.sortedProjects) { project in
@@ -61,7 +83,15 @@ struct ContentView: View {
                             ProjectIconView(project: project)
                             VStack(alignment: .leading, spacing: 5) {
                                 Text(project.name).font(.system(.body, weight: .medium)).lineLimit(1)
-                                Text(sidebarStatus(project)).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                                let status = store.status(for: project)
+                                HStack(spacing: 4) {
+                                    if store.activeID == project.id {
+                                        ProgressView().controlSize(.mini)
+                                    } else if status != .ready {
+                                        Image(systemName: status.symbol).foregroundStyle(status.tint)
+                                    }
+                                    Text(status.rawValue).foregroundStyle(.secondary).lineLimit(1)
+                                }.font(.caption)
                             }
                             Spacer(minLength: 0)
                             let count = store.changes[project.id]?.count ?? 0
@@ -75,10 +105,6 @@ struct ContentView: View {
                             .accessibilityHidden(count == 0)
                             .accessibilityLabel("\(count) uncommitted Git files")
                             .help("\(count) uncommitted Git files")
-                            ProgressView().controlSize(.small)
-                                .frame(width: 16, height: 16)
-                                .opacity(store.activeID == project.id ? 1 : 0)
-                                .accessibilityHidden(store.activeID != project.id)
                         }.padding(.vertical, 4).tag(project.id)
                     }
                 }
@@ -159,88 +185,121 @@ struct ContentView: View {
     }
 
     private func dashboard(_ project: TrackedProject) -> some View {
-        GeometryReader { geometry in
-         VStack(spacing: 0) {
-            ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        header(project)
-                        settings(project)
-                    }
-                    runBar(project)
-                    changeList(project)
-                }.padding(20)
+        let status = store.status(for: project)
+        return GeometryReader { geometry in
+            VStack(spacing: 0) {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        header(project, compact: geometry.size.width < 420)
+
+                        RunStatusView(status: status,
+                            progress: status.showsProgress ? store.buildProgress[project.id] : nil,
+                            lastSuccess: project.lastSuccess,
+                            queuePosition: store.queue.firstIndex(of: project.id).map { $0 + 1 },
+                            firstError: status == .failed ? store.diagnostics[project.id]?.first { $0.severity == .error } : nil,
+                            showOutput: { store.showOutput(project.id, $0) })
+
+                        deviceNotice
+                        changeList(project)
+                    }.padding(16)
+                }
+                ProjectOutputView(store: store, projectID: project.id,
+                    maximumContentHeight: max(120, geometry.size.height - 230))
             }
-            ProjectOutputView(store: store, projectID: project.id,
-                maximumContentHeight: max(120, geometry.size.height - 230))
-         }
         }
         .background(Color(nsColor: .windowBackgroundColor))
         .id(project.id)
     }
 
-    private func header(_ project: TrackedProject) -> some View {
-        HStack(spacing: 12) {
-            Text(project.name).font(.headline).lineLimit(1)
-            Button {
-                NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.containerPath)])
-            } label: {
-                Label(project.rootPath.replacingOccurrences(of: NSHomeDirectory(), with: "~"), systemImage: "folder")
-                    .font(.caption).lineLimit(1).truncationMode(.middle)
-            }.buttonStyle(.plain).foregroundStyle(.secondary).help("Show in Finder: " + project.rootPath)
+    private func header(_ project: TrackedProject, compact: Bool) -> some View {
+        let discovering = store.discovering.contains(project.id)
+        let locked = store.activeID == project.id || store.queue.contains(project.id)
+        let scheme = project.scheme.isEmpty ? "Choose scheme" : project.scheme
+        let configuration = project.configuration.isEmpty ? "Choose configuration" : project.configuration
+        let settings = "\(scheme) · \(configuration)"
+        let path = project.rootPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        return HStack(spacing: 8) {
+            HStack(spacing: 10) {
+                Text(project.name).font(.headline).lineLimit(1).truncationMode(.tail)
+                    .layoutPriority(1).help(project.name)
+                Button {
+                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.containerPath)])
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder").fixedSize()
+                        if !compact { Text(path).lineLimit(1).truncationMode(.middle) }
+                    }.font(.caption)
+                }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .help("Show in Finder: " + project.rootPath)
+                .accessibilityLabel("Show \(project.name) in Finder")
+            }
+
             Spacer(minLength: 0)
+            ProjectVersionView(project: project)
+                .frame(width: 76)
+                .disabled(locked)
             Menu {
+                if discovering {
+                    Text("Finding schemes…")
+                } else {
+                    settingsMenu("Scheme", selection: binding(project, \.scheme),
+                                 choices: project.schemes, suggested: store.recommendedSchemes[project.id])
+                        .disabled(locked)
+                }
+                settingsMenu("Configuration", selection: binding(project, \.configuration),
+                             choices: project.configurations)
+                    .disabled(locked || discovering)
+                Divider()
+                RunActionsMenu(store: store, project: project)
+                Divider()
                 Button("Show in Finder", systemImage: "folder") {
                     NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.containerPath)])
                 }
                 Button("Refresh Schemes", systemImage: "arrow.clockwise") {
                     Task { await store.refreshSchemes(project.id) }
-                }.disabled(store.activeID == project.id || store.queue.contains(project.id))
+                }.disabled(locked || discovering)
                 Divider()
                 Button("Remove Project", systemImage: "trash", role: .destructive) { store.remove(project.id) }
-                    .disabled(store.activeID == project.id || store.queue.contains(project.id))
-            } label: { Image(systemName: "ellipsis").frame(width: 24, height: 24).contentShape(Rectangle()) }
-                .menuStyle(.borderlessButton).fixedSize()
-        }
-    }
-
-    private func toolbarRunControls(_ project: TrackedProject) -> some View {
-        HStack(spacing: 8) {
-            if store.activeID == project.id {
-                Button("Stop", systemImage: "stop.fill") { store.stop() }
-                    .help("Cancel the current build, archive, or launch")
-            } else if store.queue.contains(project.id) {
-                Button("Unqueue", systemImage: "xmark") { store.unqueue(project.id) }
-            } else {
-                Button(store.activeID == nil ? "Run" : "Queue Run", systemImage: "play.fill") {
-                    store.enqueue(project.id)
+                    .disabled(locked)
+            } label: {
+                HStack(spacing: 5) {
+                    Text(scheme).truncationMode(.middle).frame(minWidth: 32)
+                    Text("·").foregroundStyle(.secondary).fixedSize()
+                    Text(configuration).truncationMode(.tail)
+                    Image(systemName: "ellipsis").fixedSize()
                 }
-                .disabled(!store.canRun(project))
-                .help("Build, install, and launch the selected scheme")
-                RunActionsMenu(store: store, project: project)
+                .font(.caption.weight(.medium)).lineLimit(1)
+                .padding(.horizontal, 8).frame(height: 22)
+                .contentShape(Capsule())
             }
+            .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+            .controlSize(.small)
+            .frame(height: 22)
+            .modifier(RunnerGlass(cornerRadius: 11, interactive: true))
+            .accessibilityLabel("Project settings and actions")
+            .accessibilityValue(settings)
+            .help("Scheme: \(scheme)\nConfiguration: \(configuration)")
         }
-        .labelStyle(.titleAndIcon)
-        .padding(.horizontal, 12)
     }
 
     private func destinationPicker(_ project: TrackedProject) -> some View {
         let selected = store.destinations.first { $0.id == project.destinationID }
+        let name = selected?.name ?? (project.destinationID.isEmpty ? "Choose a destination" : "Device unavailable")
         return Button { showDestinations.toggle() } label: {
-                HStack(spacing: 8) {
-                    Image(systemName: selected?.kind == .simulator ? "iphone.gen3" : "iphone")
-                        .foregroundStyle(.secondary)
-                    Text(selected?.name ?? (project.destinationID.isEmpty ? "Choose a destination" : "Device unavailable"))
-                        .lineLimit(1).truncationMode(.tail)
-                    Spacer(minLength: 8)
-                    Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                }
-                .padding(.horizontal, 12).padding(.vertical, 6)
-                .frame(width: 210).contentShape(Rectangle())
+            HStack(spacing: 7) {
+                Image(systemName: selected?.kind == .simulator ? "iphone.gen3" : "iphone")
+                    .foregroundStyle(.secondary).frame(width: 14)
+                Text(name).font(.body.weight(.medium)).lineLimit(1).truncationMode(.tail)
+                Spacer(minLength: 0)
+                Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             }
-        .buttonStyle(.plain)
+            .padding(.horizontal, 12)
+            .frame(width: 204, height: 28).contentShape(Rectangle())
+        }
+        .buttonStyle(.borderless)
         .disabled(store.activeID == project.id || store.queue.contains(project.id))
-        .help("Run destination for \(project.name)")
+        .help("Run destination for \(project.name) · \(name)")
         .popover(isPresented: $showDestinations, arrowEdge: .bottom) {
             VStack(alignment: .leading, spacing: 0) {
                 HStack {
@@ -296,149 +355,52 @@ struct ContentView: View {
         }.buttonStyle(.plain)
     }
 
-    private func settings(_ project: TrackedProject) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .top, spacing: 12) {
-                    schemePicker(project).fixedSize(horizontal: true, vertical: false)
-                    configurationPicker(project)
-                    Spacer(minLength: 0)
-                    ProjectVersionView(project: project).fixedSize(horizontal: true, vertical: false)
-                }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(alignment: .top, spacing: 12) {
-                        schemePicker(project)
-                        configurationPicker(project)
-                        Spacer(minLength: 0)
-                    }
-                    ProjectVersionView(project: project)
-                }
-            }.controlSize(.small)
-            if store.deviceMessage != nil || (store.destinations.isEmpty && !store.loadingDevices) {
-                Divider()
-                VStack(alignment: .leading, spacing: 9) {
-                    if let message = store.deviceMessage {
-                        DisclosureGroup("Device discovery needs attention") {
-                            Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                        }.font(.caption)
-                    } else if store.destinations.isEmpty && !store.loadingDevices {
-                        Text("Connect and trust your iPhone, enable Developer Mode, then open the destination list.")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-        }
-        .disabled(store.activeID == project.id || store.queue.contains(project.id))
-    }
-
-    private func schemePicker(_ project: TrackedProject) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            if store.discovering.contains(project.id) {
-                HStack { ProgressView().controlSize(.small); Text("Discovering schemes…").font(.callout) }
-            } else {
-                Picker("Scheme", selection: binding(project, \.scheme)) {
-                    Text("Choose an app scheme").tag("")
-                    if !project.scheme.isEmpty && !project.schemes.contains(project.scheme) {
-                        Text("\(project.scheme) · Unavailable").tag(project.scheme)
-                    }
-                    ForEach(pickerOptions(project.schemes), id: \.self) { name in
-                        Text(name + (store.recommendedSchemes[project.id] == name ? " · Suggested" : "")).tag(name)
-                    }
-                }.labelsHidden()
-            }
-            if let suggested = store.recommendedSchemes[project.id], suggested != project.scheme {
-                Button("Use suggested: \(suggested)") { store.update(project.id) { $0.scheme = suggested } }
-                    .buttonStyle(.plain).font(.caption).foregroundStyle(.tint)
-            }
-        }.frame(minWidth: 120, idealWidth: 200, maxWidth: 200, alignment: .leading)
-    }
-
-    private func configurationPicker(_ project: TrackedProject) -> some View {
-        Picker("Configuration", selection: binding(project, \.configuration)) {
-            Text("Choose configuration").tag("")
-            if !project.configuration.isEmpty && !project.configurations.contains(project.configuration) {
-                Text("\(project.configuration) · Unavailable").tag(project.configuration)
-            }
-            ForEach(pickerOptions(project.configurations), id: \.self) { Text($0).tag($0) }
-        }.labelsHidden().frame(width: 110)
-    }
-
-    private func runBar(_ project: TrackedProject) -> some View {
-        VStack(alignment: .leading, spacing: 16) {
-            HStack(spacing: 14) {
-                VStack(alignment: .leading, spacing: 5) {
-                    HStack(spacing: 8) {
-                        if store.activeID == project.id { ProgressView().controlSize(.small) }
-                        Text(store.statuses[project.id] ?? "Ready to run").font(.headline)
-                        if store.activeID == project.id, let start = store.startedAt {
-                            TimelineView(.periodic(from: .now, by: 1)) { context in
-                                Text(elapsed(context.date.timeIntervalSince(start))).font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                    if let date = project.lastSuccess {
-                        Text("Last successful run \(date.formatted(date: .abbreviated, time: .shortened))")
-                            .font(.caption).foregroundStyle(.secondary)
-                    } else { Text("No successful run yet").font(.caption).foregroundStyle(.secondary) }
-                }
-                Spacer()
-            }
-            if let progress = store.buildProgress[project.id] {
-                progressPanel(project, progress: progress)
-            }
+    @ViewBuilder private var deviceNotice: some View {
+        if let message = store.deviceMessage {
+            DisclosureGroup("Device discovery needs attention") {
+                Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
+            }.font(.caption)
+        } else if store.destinations.isEmpty && !store.loadingDevices {
+            Text("Connect and trust your iPhone, enable Developer Mode, then open the destination list.")
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
-    private func progressPanel(_ project: TrackedProject, progress: BuildProgress) -> some View {
-        let active = store.activeID == project.id
-        let succeeded = ["Run succeeded", "Launched", "Archive succeeded"].contains(store.statuses[project.id] ?? "")
-        let phases: [RunPhase] = progress.archiving ? [.building] : progress.launchOnly ? [.launching] : RunPhase.allCases
-        return VStack(alignment: .leading, spacing: 12) {
-            HStack(spacing: 14) {
-                ForEach(phases, id: \.rawValue) { phase in
-                    let done = succeeded || phase.rawValue < progress.phase.rawValue
-                    let current = phase == progress.phase
-                    HStack(spacing: 6) {
-                        Image(systemName: done ? "checkmark.circle.fill" : current && !active ? "exclamationmark.circle" : "circle")
-                        Text(progress.archiving ? "Archive" : phase.label).font(.caption.weight(current ? .semibold : .regular))
-                    }
-                    .foregroundStyle(done ? Color.green : current ? Color.accentColor : Color.secondary)
-                    if phase != phases.last { Rectangle().fill(.quaternary).frame(height: 1) }
+    private func settingsMenu(_ title: String, selection: Binding<String>, choices: [String],
+                              suggested: String? = nil) -> some View {
+        let current = selection.wrappedValue
+        return Menu(current.isEmpty ? title : "\(title) · \(current)") {
+            Picker(title, selection: selection) {
+                Text(title == "Scheme" ? "Choose an app scheme" : "Choose configuration").tag("")
+                if !current.isEmpty && !choices.contains(current) {
+                    Text("\(current) · Unavailable").tag(current)
+                }
+                ForEach(pickerOptions(choices), id: \.self) { name in
+                    Text(name + (name == suggested ? " · Suggested" : "")).tag(name)
                 }
             }
-            if active {
-                ProgressView().progressViewStyle(.linear)
-                Text(progress.activity).font(.callout).lineLimit(2).help(progress.activity)
-                TimelineView(.periodic(from: .now, by: 1)) { context in
-                    if context.date.timeIntervalSince(progress.lastOutput) >= 10 {
-                        Text("Waiting for tool output · \(elapsed(context.date.timeIntervalSince(progress.lastOutput))) since last update")
-                            .font(.caption).foregroundStyle(.secondary)
-                    }
-                }
-            }
-            if progress.activities > 0 || progress.warnings > 0 || progress.errors > 0 {
-                HStack(spacing: 16) {
-                    Text("\(progress.activities) build activities")
-                    Button { store.showIssues(project.id, filter: .warnings) } label: {
-                        Label("\(progress.warnings) warnings", systemImage: "exclamationmark.triangle")
-                            .foregroundStyle(progress.warnings > 0 ? Color.orange : Color.secondary)
-                    }.buttonStyle(.plain).help("Show build warnings")
-                    Button { store.showIssues(project.id, filter: .errors) } label: {
-                        Label("\(progress.errors) errors", systemImage: "xmark.octagon")
-                            .foregroundStyle(progress.errors > 0 ? Color.red : Color.secondary)
-                    }.buttonStyle(.plain).help("Show run errors")
-                }.font(.caption.monospacedDigit()).foregroundStyle(.secondary)
-            }
+            .labelsHidden().pickerStyle(.inline)
         }
-        .padding(16).background(.background, in: RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(.quaternary))
-        .accessibilityElement(children: .combine)
     }
 
     private func changeList(_ project: TrackedProject) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
-                Text("Git changes").font(.headline)
+                if let changes = store.changes[project.id], !changes.isEmpty {
+                    Button { showChanges.toggle() } label: {
+                        HStack(spacing: 7) {
+                            Image(systemName: showChanges ? "chevron.down" : "chevron.right")
+                                .font(.caption.weight(.semibold)).frame(width: 12)
+                            Text("Git changes").font(.headline)
+                            Text("\(changes.count)").font(.caption.monospacedDigit())
+                                .padding(.horizontal, 6).padding(.vertical, 1)
+                                .background(.quaternary, in: Capsule())
+                        }.contentShape(Rectangle())
+                    }.buttonStyle(.plain)
+                        .accessibilityValue(showChanges ? "Expanded" : "Collapsed")
+                } else {
+                    Text("Git changes").font(.headline)
+                }
                 Spacer()
                 Button { store.scan(project.id) } label: { Image(systemName: "arrow.clockwise").frame(width: 24, height: 24).contentShape(Rectangle()) }
                     .buttonStyle(.plain).help("Refresh Git status")
@@ -448,33 +410,29 @@ struct ContentView: View {
             } else if let changes = store.changes[project.id] {
                 if changes.isEmpty {
                     Label("Working tree clean", systemImage: "checkmark.circle").foregroundStyle(.secondary).padding(.vertical, 8)
-                } else {
-                    DisclosureGroup("\(changes.count) files changed", isExpanded: $showChanges) {
-                        LazyVStack(spacing: 0) {
-                            ForEach(changes) { change in
-                                Button {
-                                    reviewChange = change; reviewVisible = true
-                                } label: {
-                                    HStack {
-                                        Text(change.displayPath).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                                        Spacer()
-                                        Text(change.detail).font(.caption).lineLimit(1).layoutPriority(-1)
-                                            .foregroundStyle(change.kind == "Deleted" || change.kind == "Conflict" ? Color.red : Color.secondary)
-                                        changeEditTime(change)
-                                        changeLineCounts(change)
-                                        Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
-                                    }
-                                    .padding(.horizontal, 6).padding(.vertical, 7)
-                                    .contentShape(Rectangle())
-                                    .background(reviewVisible && reviewChange?.path == change.path ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                                }.buttonStyle(.plain).help("Review changes in \(change.path)")
-                            }
-                        }.padding(.top, 8)
+                } else if showChanges {
+                    LazyVStack(spacing: 0) {
+                        ForEach(changes) { change in
+                            Button {
+                                reviewChange = change; reviewVisible = true
+                            } label: {
+                                HStack {
+                                    Text(change.displayPath).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
+                                    Spacer()
+                                    Text(change.detail).font(.caption).lineLimit(1).layoutPriority(-1)
+                                        .foregroundStyle(change.kind == "Deleted" || change.kind == "Conflict" ? Color.red : Color.secondary)
+                                    changeEditTime(change)
+                                    changeLineCounts(change)
+                                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
+                                }
+                                .padding(.horizontal, 6).padding(.vertical, 7)
+                                .contentShape(Rectangle())
+                                .background(reviewVisible && reviewChange?.path == change.path ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 5))
+                            }.buttonStyle(.plain).help("Review changes in \(change.path)")
+                        }
                     }
                 }
             } else { ProgressView("Reading Git status…").controlSize(.small) }
-            Text("Uncommitted Git changes · Staged, unstaged, and untracked · Repository-relative paths")
-                .font(.caption).foregroundStyle(.tertiary)
         }
     }
 
@@ -523,11 +481,4 @@ struct ContentView: View {
             store.update(project.id) { $0[keyPath: keyPath] = value }
         })
     }
-    private func sidebarStatus(_ project: TrackedProject) -> String {
-        if let status = store.statuses[project.id] { return status }
-        if store.scanErrors[project.id] != nil { return "Git status unavailable" }
-        guard let changes = store.changes[project.id] else { return "Reading Git status…" }
-        return changes.isEmpty ? "Working tree clean" : "Uncommitted changes"
-    }
-    private func elapsed(_ seconds: TimeInterval) -> String { "\(Int(seconds) / 60):\(String(format: "%02d", Int(seconds) % 60))" }
 }

@@ -13,11 +13,21 @@ struct XcodeRunnerApp: App {
                 .onAppear { appDelegate.store = store }
         }
         .defaultSize(width: 1120, height: 820)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .commands {
             CommandMenu("Run") {
                 Button("Run Selected Project") { store.runSelectedProject() }
                     .keyboardShortcut("r", modifiers: .command)
                     .disabled(!store.canRunSelectedProject)
+                Button("Stop") {
+                    if let project = store.selected { store.stop(project) }
+                }
+                .keyboardShortcut(".", modifiers: .command)
+                .disabled(store.selected.flatMap { store.stopAction(for: $0) } == nil)
+                Button("Launch Again") {
+                    if let project = store.selected { store.launchAgain(project) }
+                }
+                .disabled(store.activeID != nil || !(store.selected.map { store.canLaunch($0) } ?? false))
                 Divider()
                 Button("Archive → Open in Xcode Organizer") {
                     if let project = store.selected { store.archive(project) }

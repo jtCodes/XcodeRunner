@@ -64,12 +64,17 @@ struct ProjectOutputView: View {
                 .accessibilityHidden(!expanded)
         }
         .animation(collapseAnimation, value: expanded)
-        .onChange(of: store.issueNavigation?.id) { _, _ in
-            guard let request = store.issueNavigation, request.projectID == projectID else { return }
-            issueFilter = request.filter; tab = "issues"; expanded = true
+        .onChange(of: store.outputNavigation?.id) { _, _ in
+            guard let request = store.outputNavigation, request.projectID == projectID else { return }
+            switch request.destination {
+            case .build: tab = "build"
+            case .console: tab = "console"
+            case .issues(let filter): issueFilter = filter; tab = "issues"
+            }
+            expanded = true
         }
         .onAppear {
-            if store.statuses[projectID] == "Failed", store.diagnostics[projectID]?.isEmpty == false {
+            if store.statuses[projectID] == .failed, store.diagnostics[projectID]?.isEmpty == false {
                 issueFilter = .errors; tab = "issues"
             } else if store.consoles[projectID] != nil && store.activeID != projectID { tab = "console" }
         }

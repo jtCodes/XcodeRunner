@@ -5,42 +5,69 @@ struct ProjectVersionView: View {
     @State private var value: ProjectVersion?
     @State private var error: String?
     @State private var loading = false
-    @State private var editing = false
+    @State private var presented = false
     @State private var refresh = UUID()
 
+    private var versionLabel: String {
+        if loading { return "Reading…" }
+        guard let value else { return error == nil ? "Version —" : "Version" }
+        return "v\(value.version.isEmpty ? "—" : value.version) (\(value.build.isEmpty ? "—" : value.build))"
+    }
+
+    private var reason: String? { error ?? value?.unavailableReason }
+
+    private var hint: String {
+        if let reason { return reason }
+        if let value { return "Edit version \(value.version) and build \(value.build)" }
+        return loading ? "Reading version…" : "Choose a scheme to read its version."
+    }
+
     var body: some View {
-        VStack(alignment: .trailing, spacing: 4) {
-          HStack(spacing: 8) {
-            if loading { ProgressView().controlSize(.small); Text("Reading version…") }
-            else if let value {
-                Text("v\(value.version.isEmpty ? "—" : value.version) (\(value.build.isEmpty ? "—" : value.build))").monospacedDigit().lineLimit(1)
-                    .help("App version \(value.version), build \(value.build)")
-                Button { editing = true } label: { Image(systemName: "square.and.pencil").frame(width: 20, height: 20) }
-                    .buttonStyle(.plain).accessibilityLabel("Edit Version and Build")
-                    .disabled(!value.editable)
-                    .help(value.editable ? "Edit \(value.target) · \(value.configuration)" : value.unavailableReason ?? "Version editing unavailable")
-            } else { Text(error ?? "Choose a scheme to read its version.").foregroundStyle(.secondary) }
-            Button { refresh = UUID() } label: { Image(systemName: "arrow.clockwise") }
-                .buttonStyle(.plain).disabled(loading || project.scheme.isEmpty).help("Refresh version")
-          }
-          if let reason = value?.unavailableReason {
-              Text(reason).font(.caption).foregroundStyle(.secondary)
-          }
+        Button { presented = true } label: {
+            HStack(spacing: 4) {
+                Text(versionLabel).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85).truncationMode(.middle)
+                if reason != nil { Image(systemName: "info.circle") }
+            }
+            .font(.caption.weight(.medium))
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity).frame(height: 22)
+            .contentShape(Capsule())
         }
-        .font(.caption)
+        .buttonStyle(.plain)
+        .disabled(loading || (value == nil && error == nil))
+        .modifier(RunnerGlass(cornerRadius: 11, interactive: true))
+        .accessibilityLabel(reason == nil ? "Edit Version and Build" : "Version details")
+        .accessibilityValue(versionLabel)
+        .help(hint)
+        .contextMenu {
+            Button("Refresh Version", systemImage: "arrow.clockwise") { refresh = UUID() }
+                .disabled(loading || project.scheme.isEmpty)
+        }
+        .popover(isPresented: $presented, arrowEdge: .top) {
+            if let value, value.editable {
+                VersionEditor(value: value) { refresh = UUID() }
+            } else if let reason {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text(value == nil ? "Version unavailable" : "Read-only version").font(.headline)
+                    Text(reason).font(.callout).textSelection(.enabled).fixedSize(horizontal: false, vertical: true)
+                    Button("Refresh Version", systemImage: "arrow.clockwise") {
+                        presented = false
+                        refresh = UUID()
+                    }
+                }.padding(16).frame(width: 310)
+            }
+        }
         .task(id: "\(project.id)|\(project.scheme)|\(project.configuration)|\(refresh)") {
+            presented = false
             value = nil; error = nil
-            guard !project.scheme.isEmpty else { return }
-            loading = true
-            defer { loading = false }
+            loading = !project.scheme.isEmpty
+            guard loading else { return }
+            defer { if !Task.isCancelled { loading = false } }
             do {
                 let result = try await ProjectVersion.load(project)
                 guard !Task.isCancelled else { return }
                 value = result
             } catch { if !Task.isCancelled { self.error = error.localizedDescription } }
-        }
-        .sheet(isPresented: $editing) {
-            if let value { VersionEditor(value: value) { refresh = UUID() } }
         }
     }
 }
@@ -59,11 +86,15 @@ private struct VersionEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("Version & Build").font(.title2.bold())
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Version & Build").font(.headline)
             Text("\(value.target) · \(value.configuration)").foregroundStyle(.secondary)
-            Text(value.saveDescription).font(.caption).foregroundStyle(.secondary)
+            if !value.saveDescription.isEmpty {
+                Text(value.saveDescription).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HStack {
+                Text("Version").frame(width: 50, alignment: .leading)
                 TextField("Version", text: $version)
                 ForEach(Array(["Major", "Minor", "Patch"].enumerated()), id: \.offset) { index, title in
                     Button(title) { if let next = ProjectVersion.bumped(version, component: index) { version = next } }
@@ -71,6 +102,7 @@ private struct VersionEditor: View {
                 }
             }
             HStack {
+                Text("Build").frame(width: 50, alignment: .leading)
                 TextField("Build", text: $build)
                 Button("+1") { if let next = ProjectVersion.bumped(build) { build = next } }
                     .disabled(!ProjectVersion.valid(build))
@@ -79,12 +111,12 @@ private struct VersionEditor: View {
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }.keyboardShortcut(.cancelAction)
-                Button(value.targetConfigurationIDs.count > 1 && !value.projectKeys.isEmpty ? "Save & Sync" : "Save") {
+                Button(value.syncsConfigurations ? "Save & Sync" : "Save") {
                     do { try value.save(version: version, build: build); saved(); dismiss() }
                     catch { self.error = error.localizedDescription }
                 }.keyboardShortcut(.defaultAction)
-                    .disabled(!ProjectVersion.valid(version) || !ProjectVersion.valid(build) || (version == value.version && build == value.build && (value.targetConfigurationIDs.count <= 1 || value.projectKeys.isEmpty)))
+                    .disabled(!ProjectVersion.valid(version) || !ProjectVersion.valid(build) || (version == value.version && build == value.build && !value.syncsConfigurations))
             }
-        }.padding(24).frame(width: 520)
+        }.padding(18).frame(width: 420)
     }
 }

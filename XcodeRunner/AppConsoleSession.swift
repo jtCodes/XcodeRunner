@@ -52,7 +52,9 @@ final class AppConsoleSession: ObservableObject, Identifiable {
     let runSettingsKey: String?
     var appState: AppExecutionState {
         if stopped || failure != nil { return .unknown }
-        if launched { return ended ? .exited : .running }
+        if launched && ended { return .exited }
+        if terminationPending { return .stopping }
+        if launched { return .running }
         return isRunning ? .starting : .unknown
     }
     @Published private(set) var text = ""
@@ -66,6 +68,7 @@ final class AppConsoleSession: ObservableObject, Identifiable {
     private var operation: Task<Void, Never>?
     private var ended = false
     private var stopped = false
+    private var terminationPending = false
     private var failure: String?
 
     init(destination: RunDestination, bundleID: String, runSettingsKey: String? = nil, launchCommand: ConsoleLaunchCommand? = nil) {
@@ -115,6 +118,20 @@ final class AppConsoleSession: ObservableObject, Identifiable {
             try await Task.sleep(for: .milliseconds(100))
         }
     }
+    func requestAppTermination() throws {
+        guard appState == .running else { return }
+        try runner.requestTermination()
+        terminationPending = true
+        status = "Stopping app…"
+        append("\n— Requested app termination —\n")
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard let self, self.appState == .stopping else { return }
+            self.terminationPending = false
+            self.status = "Live"
+            self.append("\n— App exit not confirmed. You can try Stop again. —\n")
+        }
+    }
     func stop() {
         guard !stopped else { return }
         stopped = true
@@ -152,10 +169,11 @@ enum ConsoleText {
 
 
 enum AppExecutionState: Equatable, Sendable {
-    case running, exited, starting, unknown, waitingForUnlock
+    case running, stopping, exited, starting, unknown, waitingForUnlock
     var label: String {
         switch self {
         case .running: return "App Running"
+        case .stopping: return "App Stopping"
         case .exited: return "App Exited"
         case .starting: return "App Starting"
         case .unknown: return "App Unknown"
@@ -165,6 +183,7 @@ enum AppExecutionState: Equatable, Sendable {
     var detail: String {
         switch self {
         case .running: return "The console is attached to the launched app. It may be in the foreground or background."
+        case .stopping: return "Waiting for the attached app to exit."
         case .exited: return "The attached app has exited."
         case .starting: return "Waiting for app launch and console connection."
         case .waitingForUnlock: return "Unlock your device within two minutes to continue the run automatically."

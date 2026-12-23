@@ -1,5 +1,61 @@
 import Foundation
 
+enum RunStatus: String, Sendable {
+    case ready = "Ready to run"
+    case discovering = "Finding schemes"
+    case discoveryFailed = "Scheme discovery failed"
+    case needsScheme = "Choose a scheme"
+    case needsConfiguration = "Choose a configuration"
+    case findingDevices = "Finding devices"
+    case needsDestination = "Choose a destination"
+    case unavailable = "Device unavailable"
+    case queued = "Queued"
+    case preparing = "Preparing"
+    case building = "Building"
+    case locating = "Locating app"
+    case booting = "Starting simulator"
+    case installing = "Installing"
+    case locked = "Waiting for unlock"
+    case launching = "Launching"
+    case preparingArchive = "Preparing archive"
+    case archiving = "Archiving"
+    case openingArchive = "Opening archive"
+    case stopping = "Stopping…"
+    case succeeded = "Run succeeded"
+    case launched = "Launched"
+    case running = "Running"
+    case stoppingApp = "Stopping app…"
+    case exited = "Exited"
+    case disconnected = "Console disconnected"
+    case archived = "Archive succeeded"
+    case failed = "Failed"
+    case cancelled = "Cancelled"
+
+    var showsProgress: Bool {
+        switch self {
+        case .ready, .discovering, .discoveryFailed, .needsScheme, .needsConfiguration,
+             .findingDevices, .needsDestination, .unavailable, .queued: return false
+        default: return true
+        }
+    }
+
+    var showsAppState: Bool { self == .running || self == .stoppingApp || self == .exited || self == .disconnected }
+    var didLaunch: Bool { self == .succeeded || self == .launched || showsAppState }
+    var isSuccess: Bool { didLaunch || self == .archived }
+
+    // A previous console can stay alive while another build or archive is in progress.
+    func displaying(_ state: AppExecutionState) -> RunStatus {
+        guard didLaunch else { return self }
+        switch state {
+        case .running: return .running
+        case .stopping: return .stoppingApp
+        case .exited: return .exited
+        case .unknown: return .disconnected
+        case .starting, .waitingForUnlock: return self
+        }
+    }
+}
+
 enum RunPhase: Int, CaseIterable, Sendable {
     case preparing, building, installing, launching
     var label: String {
@@ -21,6 +77,32 @@ struct BuildProgress: Sendable {
     var launchOnly = false
     var archiving = false
     var lastOutput = Date()
+    var startedAt = Date()
+    var finishedAt: Date?
+    var target = ""
+
+    var phases: [RunPhase] {
+        archiving ? [.building] : launchOnly ? [.launching] : RunPhase.allCases
+    }
+
+    func elapsed(at date: Date) -> String {
+        Self.duration((finishedAt ?? date).timeIntervalSince(startedAt))
+    }
+
+    static func duration(_ interval: TimeInterval) -> String {
+        let seconds = max(0, Int(interval))
+        return String(format: "%d:%02d", seconds / 60, seconds % 60)
+    }
+
+    var failureTitle: String {
+        if archiving { return "Archive failed" }
+        switch phase {
+        case .preparing: return "Preparation failed"
+        case .building: return "Build failed"
+        case .installing: return "Install failed"
+        case .launching: return "Launch failed"
+        }
+    }
 }
 
 /// xcodebuild does not expose a stable total-task count in its text stream.
@@ -29,7 +111,11 @@ struct BuildOutputParser {
     private var pending = ""
     private var diagnosticIDs: Set<String> = []
     private(set) var diagnostics: [BuildDiagnostic] = []
-    var progress = BuildProgress(phase: .building, activity: "Preparing build")
+    private(set) var progress: BuildProgress
+
+    init(progress: BuildProgress = BuildProgress(phase: .building, activity: "Preparing build")) {
+        self.progress = progress
+    }
 
     mutating func consume(_ text: String) {
         pending += text
