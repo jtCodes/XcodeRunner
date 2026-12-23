@@ -1,12 +1,10 @@
 # XcodeRunner
 
-<img width="1377" height="924" alt="Screenshot 2026-11-16 at 6 04 19 PM" src="https://github.com/user-attachments/assets/6d35b482-3570-4bfc-9ee1-888e1b225ef6" />
+![XcodeRunner showing an app running on an iPad, with CPU and memory usage, build progress, and live console logs](docs/xcoderunner.png)
 
 **Review AI-generated changes. Test on your device. Keep Xcode closed.**
 
 A lightweight native Mac companion for developers working with Codex, Cursor, VS Code, or another editor. Follow the code changes your AI tool makes, decide when to build, and validate the results on an iPhone, iPad, or simulator.
-
-![XcodeRunner showing an app running on an iPad, with CPU and memory usage, build progress, and live console logs](docs/xcoderunner.png)
 
 ## Is it for you?
 
