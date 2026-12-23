@@ -7,6 +7,7 @@ struct ContentView: View {
     @State private var reviewVisible = false
     @State private var reviewChange: FileChange?
     @State private var showDestinations = false
+    @State private var toolbarWidths = ToolbarWidths(available: 660)
     @State private var selectedProjectIDs: Set<UUID> = []
 
     var body: some View {
@@ -14,17 +15,27 @@ struct ContentView: View {
             sidebar
         } detail: {
             if let project = store.selected {
+                let status = store.status(for: project)
                 HSplitView {
-                    dashboard(project).frame(minWidth: 320)
+                    dashboard(project, status: status).frame(minWidth: 320)
                     if reviewVisible, let change = reviewChange {
                         GitReviewView(store: store, project: project, change: change) { reviewVisible = false }
                             .id("\(project.id)|\(change.path)")
                             .frame(minWidth: 360, idealWidth: 620, maxWidth: 1200)
                     }
                 }
+                .background {
+                    RunContentBackground(status: status)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                        .ignoresSafeArea(.container, edges: .top)
+                }
+                .onGeometryChange(for: ToolbarWidths.self) { ToolbarWidths(available: $0.size.width) } action: {
+                    toolbarWidths = $0
+                }
             } else { emptyState }
         }
         .navigationTitle("XcodeRunner")
+        .toolbarBackground(.hidden, for: .windowToolbar)
         .frame(minWidth: 980, minHeight: 680)
         .toolbar {
             ToolbarItemGroup(placement: .navigation) {
@@ -42,17 +53,30 @@ struct ContentView: View {
                         .help((stop?.rawValue ?? "Stop") + " (⌘.)")
                 }
             }
+            let title = ToolbarItem(placement: .navigation) {
+                if let project = store.selected { projectTitle(project) }
+            }
+            if #available(macOS 26, *) {
+                title.sharedBackgroundVisibility(.hidden)
+            } else {
+                title
+            }
             ToolbarItem(placement: .principal) {
                 if let project = store.selected {
                     HStack(spacing: 0) {
                         destinationPicker(project)
                         Divider().frame(height: 16)
-                        ProjectAppStatus(store: store, project: project)
-                            .frame(width: 108, alignment: .leading)
-                            .padding(.leading, 12)
+                        ProjectAppStatus(store: store, project: project, compact: toolbarWidths.compact)
+                            .frame(width: toolbarWidths.compact ? 98 : 108, alignment: .leading)
+                            .padding(.leading, toolbarWidths.compact ? 6 : 12)
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, toolbarWidths.compact ? 3 : 6)
                     .fixedSize()
+                }
+            }
+            ToolbarItem(placement: .primaryAction) {
+                if let project = store.selected {
+                    projectControls(project)
                 }
             }
         }
@@ -184,14 +208,11 @@ struct ContentView: View {
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
-    private func dashboard(_ project: TrackedProject) -> some View {
-        let status = store.status(for: project)
-        return GeometryReader { geometry in
+    private func dashboard(_ project: TrackedProject, status: RunStatus) -> some View {
+        GeometryReader { geometry in
             VStack(spacing: 0) {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        header(project, compact: geometry.size.width < 420)
-
                         RunStatusView(status: status,
                             progress: status.showsProgress ? store.buildProgress[project.id] : nil,
                             lastSuccess: project.lastSuccess,
@@ -205,40 +226,42 @@ struct ContentView: View {
                 }
                 ProjectOutputView(store: store, projectID: project.id,
                     maximumContentHeight: max(120, geometry.size.height - 230))
+                    .background(Color(nsColor: .windowBackgroundColor))
             }
         }
-        .background(Color(nsColor: .windowBackgroundColor))
         .id(project.id)
     }
 
-    private func header(_ project: TrackedProject, compact: Bool) -> some View {
+    private func projectTitle(_ project: TrackedProject) -> some View {
+        let path = (project.rootPath as NSString).abbreviatingWithTildeInPath
+        return Button {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.containerPath)])
+        } label: {
+            VStack(alignment: .leading, spacing: 0) {
+                Text(project.name).font(.headline).truncationMode(.tail)
+                Text(path).font(.caption).foregroundStyle(.secondary).truncationMode(.middle)
+            }
+            .lineLimit(1)
+            .frame(maxWidth: toolbarWidths.project, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help("\(project.name)\nShow in Finder: \(project.rootPath)")
+        .accessibilityLabel("Show \(project.name) in Finder")
+        .accessibilityValue(project.rootPath)
+    }
+
+    private func projectControls(_ project: TrackedProject) -> some View {
         let discovering = store.discovering.contains(project.id)
         let locked = store.activeID == project.id || store.queue.contains(project.id)
         let scheme = project.scheme.isEmpty ? "Choose scheme" : project.scheme
         let configuration = project.configuration.isEmpty ? "Choose configuration" : project.configuration
         let settings = "\(scheme) · \(configuration)"
-        let path = project.rootPath.replacingOccurrences(of: NSHomeDirectory(), with: "~")
-        return HStack(spacing: 8) {
-            HStack(spacing: 10) {
-                Text(project.name).font(.headline).lineLimit(1).truncationMode(.tail)
-                    .layoutPriority(1).help(project.name)
-                Button {
-                    NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: project.containerPath)])
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: "folder").fixedSize()
-                        if !compact { Text(path).lineLimit(1).truncationMode(.middle) }
-                    }.font(.caption)
-                }
-                .buttonStyle(.plain).foregroundStyle(.secondary)
-                .help("Show in Finder: " + project.rootPath)
-                .accessibilityLabel("Show \(project.name) in Finder")
-            }
-
-            Spacer(minLength: 0)
+        return HStack(spacing: 0) {
             ProjectVersionView(project: project)
-                .frame(width: 76)
+                .id(project.id)
                 .disabled(locked)
+            Divider().frame(height: 16)
             Menu {
                 if discovering {
                     Text("Finding schemes…")
@@ -263,39 +286,43 @@ struct ContentView: View {
                 Button("Remove Project", systemImage: "trash", role: .destructive) { store.remove(project.id) }
                     .disabled(locked)
             } label: {
-                HStack(spacing: 5) {
-                    Text(scheme).truncationMode(.middle).frame(minWidth: 32)
-                    Text("·").foregroundStyle(.secondary).fixedSize()
-                    Text(configuration).truncationMode(.tail)
-                    Image(systemName: "ellipsis").fixedSize()
+                ViewThatFits(in: .horizontal) {
+                    Text(verbatim: settings).fixedSize()
+                    HStack(spacing: 4) {
+                        Text(scheme).truncationMode(.middle).frame(minWidth: toolbarWidths.compact ? 44 : 54)
+                        Text("·").fixedSize()
+                        Text(configuration).layoutPriority(1)
+                    }
                 }
-                .font(.caption.weight(.medium)).lineLimit(1)
-                .padding(.horizontal, 8).frame(height: 22)
-                .contentShape(Capsule())
+                .font((toolbarWidths.compact ? Font.caption : .callout).weight(.medium))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .frame(height: 28).contentShape(Rectangle())
             }
             .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
-            .controlSize(.small)
-            .frame(height: 22)
-            .modifier(RunnerGlass(cornerRadius: 11, interactive: true))
+            .frame(maxWidth: toolbarWidths.settings)
+            .modifier(ProjectControlHover())
             .accessibilityLabel("Project settings and actions")
             .accessibilityValue(settings)
             .help("Scheme: \(scheme)\nConfiguration: \(configuration)")
         }
+        .padding(.horizontal, 4)
+        .fixedSize()
     }
 
     private func destinationPicker(_ project: TrackedProject) -> some View {
         let selected = store.destinations.first { $0.id == project.destinationID }
         let name = selected?.name ?? (project.destinationID.isEmpty ? "Choose a destination" : "Device unavailable")
         return Button { showDestinations.toggle() } label: {
-            HStack(spacing: 7) {
+            HStack(spacing: toolbarWidths.compact ? 4 : 7) {
                 Image(systemName: selected?.kind == .simulator ? "iphone.gen3" : "iphone")
                     .foregroundStyle(.secondary).frame(width: 14)
                 Text(name).font(.body.weight(.medium)).lineLimit(1).truncationMode(.tail)
                 Spacer(minLength: 0)
                 Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
             }
-            .padding(.horizontal, 12)
-            .frame(width: 204, height: 28).contentShape(Rectangle())
+            .padding(.horizontal, toolbarWidths.compact ? 4 : 12)
+            .frame(width: toolbarWidths.destination, height: 28).contentShape(Rectangle())
         }
         .buttonStyle(.borderless)
         .disabled(store.activeID == project.id || store.queue.contains(project.id))
@@ -480,5 +507,38 @@ struct ContentView: View {
             guard let current = store.projects.first(where: { $0.id == project.id }), current[keyPath: keyPath] != value else { return }
             store.update(project.id) { $0[keyPath: keyPath] = value }
         })
+    }
+}
+
+private struct ToolbarWidths: Equatable {
+    let project: CGFloat
+    let destination: CGFloat
+    let settings: CGFloat
+    let compact: Bool
+
+    init(available: CGFloat) {
+        // At minimum width the 980 pt window can have a 320 pt sidebar.
+        let extra = max(0, available - 660)
+        project = min(208, 88 + floor(extra * 0.38))
+        destination = min(204, 96 + floor(extra * 0.30))
+        settings = min(192, 120 + floor(extra * 0.20))
+        compact = available < 840
+    }
+}
+
+struct ProjectControlHover: ViewModifier {
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var hovered = false
+
+    func body(content: Content) -> some View {
+        content
+            .background {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(.primary.opacity(enabled && hovered ? 0.10 : 0))
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hovered)
+                    .allowsHitTesting(false)
+            }
+            .onHover { hovered = $0 }
     }
 }

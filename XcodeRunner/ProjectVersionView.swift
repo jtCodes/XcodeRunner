@@ -28,14 +28,14 @@ struct ProjectVersionView: View {
                 Text(versionLabel).monospacedDigit().lineLimit(1).minimumScaleFactor(0.85).truncationMode(.middle)
                 if reason != nil { Image(systemName: "info.circle") }
             }
-            .font(.caption.weight(.medium))
+            .font(.callout.weight(.medium))
             .padding(.horizontal, 6)
-            .frame(maxWidth: .infinity).frame(height: 22)
-            .contentShape(Capsule())
+            .frame(width: 86, height: 28)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .modifier(ProjectControlHover())
         .disabled(loading || (value == nil && error == nil))
-        .modifier(RunnerGlass(cornerRadius: 11, interactive: true))
         .accessibilityLabel(reason == nil ? "Edit Version and Build" : "Version details")
         .accessibilityValue(versionLabel)
         .help(hint)

@@ -32,6 +32,42 @@ extension RunStatus {
     }
 }
 
+struct RunContentBackground: View {
+    @Environment(\.colorScheme) private var scheme
+    @Environment(\.colorSchemeContrast) private var contrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    let status: RunStatus
+
+    // Keep the same wash through each stage of a build, install and launch.
+    private var color: Color {
+        switch status {
+        case .preparing, .building, .locating, .booting, .installing, .launching,
+             .preparingArchive, .archiving, .openingArchive:
+            return Color(red: 0.02, green: 0.17, blue: 0.35)
+        case .running, .succeeded, .launched, .archived:
+            return Color(red: 0.00, green: 0.24, blue: 0.18)
+        case .failed, .discoveryFailed:
+            return Color(red: 0.36, green: 0.02, blue: 0.06)
+        case .locked, .unavailable, .needsScheme, .needsConfiguration, .needsDestination:
+            return Color(red: 0.31, green: 0.17, blue: 0.02)
+        case .ready, .discovering, .findingDevices, .queued:
+            return Color(red: 0.12, green: 0.16, blue: 0.23)
+        case .stopping, .stoppingApp, .exited, .disconnected, .cancelled:
+            return .clear
+        }
+    }
+
+    var body: some View {
+        let dark = scheme == .dark
+        LinearGradient(colors: [color.opacity(dark ? 0.9 : 0.13), color.opacity(dark ? 0.55 : 0.05)],
+                       startPoint: .top, endPoint: .bottom)
+            .animation(reduceMotion ? nil : .easeInOut(duration: 0.45), value: color)
+            .opacity(contrast == .increased ? 0 : 1)
+            .allowsHitTesting(false)
+            .accessibilityHidden(true)
+    }
+}
+
 struct RunStatusView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .caption2) private var timerWidth: CGFloat = 80
@@ -46,9 +82,15 @@ struct RunStatusView: View {
         reduceMotion ? nil : .smooth(duration: 0.24)
     }
 
+    private var linkColor: Color {
+        if #available(macOS 15, *) {
+            return Color.accentColor.mix(with: .primary, by: 0.4)
+        }
+        return .primary
+    }
+
     var body: some View {
         VStack(spacing: 14) {
-            Divider()
             // Keep the same panel alive across idle, active and finished states.
             let paused = progress == nil || progress?.finishedAt != nil
             TimelineView(.animation(minimumInterval: 1, paused: paused)) { context in
@@ -67,8 +109,8 @@ struct RunStatusView: View {
     private var detail: String {
         switch status {
         case .queued: return "Starts automatically when the runner is free."
-        case .needsScheme: return "Open the project’s ••• menu and choose Scheme."
-        case .needsConfiguration: return "Open the project’s ••• menu and choose Configuration."
+        case .needsScheme: return "Choose a scheme from the toolbar menu beside the version."
+        case .needsConfiguration: return "Choose a configuration from the toolbar menu beside the version."
         case .needsDestination, .unavailable: return "Select an available device or simulator in the toolbar."
         case .discovering, .findingDevices: return "Checking available run settings…"
         case .discoveryFailed: return "Check Build Output and refresh schemes from the project menu."
@@ -257,7 +299,7 @@ struct RunStatusView: View {
             issueButton(.errors, count: progress.errors)
         }
         .buttonStyle(.plain)
-        .foregroundStyle(.tint)
+        .foregroundStyle(linkColor)
         .font(.caption.monospacedDigit()).lineLimit(1)
     }
 
