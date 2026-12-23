@@ -20,16 +20,15 @@ final class RunnerStore: ObservableObject {
     @Published private(set) var gitRevisions: [UUID: UUID] = [:]
     @Published private(set) var gitBranches: [UUID: String] = [:]
     @Published var scanErrors: [UUID: String] = [:]
-    @Published var statuses: [UUID: String] = [:]
-    @Published var logs: [UUID: String] = [:]
+    @Published private(set) var statuses: [UUID: RunStatus] = [:]
+    @Published var logs: [UUID: ConsoleLog] = [:]
     @Published private(set) var runIDs: [UUID: UUID] = [:]
     @Published var consoles: [UUID: AppConsoleSession] = [:]
-    @Published private(set) var menuAppStates: [UUID: AppExecutionState] = [:]
+    @Published private(set) var appStates: [UUID: AppExecutionState] = [:]
     @Published private(set) var lastFinishedID: UUID?
     private var consoleStateObservers: [UUID: AnyCancellable] = [:]
     private var launchingConsole: AppConsoleSession?
     @Published var activeID: UUID?
-    @Published var startedAt: Date?
     @Published var waitingForUnlockID: UUID?
     @Published var queue: [UUID] = []
     @Published var loadingDevices = false
@@ -41,7 +40,7 @@ final class RunnerStore: ObservableObject {
     @Published var importStatus: String?
     @Published var buildProgress: [UUID: BuildProgress] = [:]
     @Published var diagnostics: [UUID: [BuildDiagnostic]] = [:]
-    @Published var issueNavigation: IssueNavigationRequest?
+    @Published private(set) var outputNavigation: OutputNavigationRequest?
     private var buildParser: BuildOutputParser?
     @Published var deviceMessage: String?
     private var watchers: [UUID: ProjectWatcher] = [:]
@@ -163,7 +162,7 @@ final class RunnerStore: ObservableObject {
         guard !removable.isEmpty else { return }
         for id in removable {
             consoles[id]?.stop(); consoles[id] = nil
-            consoleStateObservers[id] = nil; menuAppStates[id] = nil
+            consoleStateObservers[id] = nil; appStates[id] = nil
             if lastFinishedID == id { lastFinishedID = nil }
             watchers[id] = nil; watcherRoots[id] = nil; gitStates[id] = nil; scanTasks[id]?.cancel(); scanTasks[id] = nil
             scanAgain.remove(id)
@@ -215,7 +214,7 @@ final class RunnerStore: ObservableObject {
             let result = try await XcodeTools.schemes(for: project)
             guard projects.contains(where: { $0.id == id }) else { return }
             recommendedSchemes[id] = result.recommended
-            if statuses[id] == "Scheme discovery failed" { statuses[id] = nil }
+            if statuses[id] == .discoveryFailed { statuses[id] = nil }
             update(id) {
                 $0.schemes = result.schemes; $0.configurations = result.configurations
                 if !result.schemes.contains($0.scheme) { $0.scheme = result.recommended ?? "" }
@@ -223,7 +222,7 @@ final class RunnerStore: ObservableObject {
             }
         } catch {
             guard projects.contains(where: { $0.id == id }) else { return }
-            statuses[id] = "Scheme discovery failed"
+            statuses[id] = .discoveryFailed
             append(error.localizedDescription + "\n", to: id)
             if reportErrors { message = error.localizedDescription }
         }
@@ -242,10 +241,30 @@ final class RunnerStore: ObservableObject {
         destinations = RunDestination.ordered(found)
         if !errors.isEmpty { deviceMessage = errors.joined(separator: "\n") }
     }
+    private func readiness(_ project: TrackedProject) -> RunStatus {
+        if discovering.contains(project.id) { return .discovering }
+        if project.scheme.isEmpty || !project.schemes.contains(project.scheme) { return .needsScheme }
+        if !project.configurations.contains(project.configuration) { return .needsConfiguration }
+        if project.destinationID.isEmpty { return .needsDestination }
+        if !destinations.contains(where: { $0.id == project.destinationID && $0.available }) {
+            return loadingDevices ? .findingDevices : .unavailable
+        }
+        return .ready
+    }
+    func status(for project: TrackedProject) -> RunStatus {
+        if queue.contains(project.id) { return .queued }
+        guard let result = statuses[project.id] else { return readiness(project) }
+        guard let state = appState(for: project) else { return result }
+        return result.displaying(state)
+    }
+    func appState(for project: TrackedProject) -> AppExecutionState? {
+        if waitingForUnlockID == project.id { return .waitingForUnlock }
+        guard consoles[project.id]?.runSettingsKey == project.settingsKey else { return nil }
+        return appStates[project.id]
+    }
     func canRun(_ project: TrackedProject) -> Bool {
-        !project.scheme.isEmpty && project.schemes.contains(project.scheme)
-            && project.configurations.contains(project.configuration) && destinations.contains { $0.id == project.destinationID && $0.available }
-            && activeID != project.id && !queue.contains(project.id) && !discovering.contains(project.id)
+        activeID != project.id && !queue.contains(project.id) && appState(for: project) != .stopping
+            && readiness(project) == .ready
     }
     func canArchive(_ project: TrackedProject) -> Bool {
         activeID == nil && queue.isEmpty && !discovering.contains(project.id)
@@ -269,7 +288,9 @@ final class RunnerStore: ObservableObject {
         }
     }
     func canLaunch(_ project: TrackedProject) -> Bool {
-        canRun(project) && project.lastBundleID != nil && project.lastRunSettings == project.settingsKey
+        guard let destination = destinations.first(where: { $0.id == project.destinationID }),
+              project.usesDeviceStats(on: destination) == (project.lastRunDeviceStats == true) else { return false }
+        return canRun(project) && project.lastBundleID != nil && project.lastRunSettings == project.settingsKey
             && project.lastRunGitState != nil && gitStates[project.id] == project.lastRunGitState && scanErrors[project.id] == nil
     }
     var canRunSelectedProject: Bool { selected.map(canRun) ?? false }
@@ -279,9 +300,9 @@ final class RunnerStore: ObservableObject {
     }
     func enqueue(_ id: UUID) {
         guard let project = projects.first(where: { $0.id == id }), canRun(project) else { return }
-        queue.append(id); statuses[id] = "Queued"; next()
+        queue.append(id); next()
     }
-    func unqueue(_ id: UUID) { queue.removeAll { $0 == id }; statuses[id] = "Removed from queue" }
+    func unqueue(_ id: UUID) { queue.removeAll { $0 == id } }
     private func next() {
         guard activeID == nil, !queue.isEmpty else { return }
         let id = queue.removeFirst()
@@ -292,30 +313,65 @@ final class RunnerStore: ObservableObject {
         guard activeID == nil, canLaunch(project) else { return }
         start(project, launchOnly: true)
     }
+    enum StopAction: String {
+        case cancel = "Stop Current Operation"
+        case unqueue = "Remove from Queue"
+        case terminate = "Stop App"
+    }
+
+    func stopAction(for project: TrackedProject) -> StopAction? {
+        if activeID == project.id { return cancelRequested ? nil : .cancel }
+        if queue.contains(project.id) { return .unqueue }
+        return appState(for: project) == .running ? .terminate : nil
+    }
+
+    func stop(_ project: TrackedProject) {
+        switch stopAction(for: project) {
+        case .cancel: cancelActiveOperation()
+        case .unqueue: unqueue(project.id)
+        case .terminate:
+            do { try consoles[project.id]?.requestAppTermination() }
+            catch { message = "Could not stop the app. \(error.localizedDescription)" }
+        case nil: break
+        }
+    }
+
     func shutdown() {
         queue.removeAll()
-        stop()
+        cancelActiveOperation()
         for console in consoles.values { console.stop() }
     }
-    func stop() {
+    private func cancelActiveOperation() {
+        guard let activeID else { return }
         cancelRequested = true
-        if let activeID { statuses[activeID] = "Stopping…" }
+        statuses[activeID] = .stopping
         command?.cancel()
         launchingConsole?.stop()
     }
     private func append(_ text: String, to id: UUID) {
-        logs[id, default: ""] += text
-        if logs[id, default: ""].count > 250_000 { logs[id] = String(logs[id, default: ""].suffix(200_000)) }
+        logs[id, default: ConsoleLog()].append(text)
     }
     private func start(_ project: TrackedProject, launchOnly: Bool, archiving: Bool = false) {
-        activeID = project.id; startedAt = Date(); cancelRequested = false
+        activeID = project.id; cancelRequested = false
         runIDs[project.id] = UUID()
-        buildProgress[project.id] = BuildProgress(launchOnly: launchOnly, archiving: archiving)
+        let device = destinations.first { $0.id == project.destinationID }
+        let target = archiving ? "\(project.scheme) · Archive" :
+            [project.scheme, project.configuration, device?.label].compactMap { $0 }.joined(separator: " · ")
+        statuses[project.id] = archiving ? .preparingArchive : launchOnly ? .launching : .preparing
+        buildProgress[project.id] = BuildProgress(
+            phase: archiving ? .building : launchOnly ? .launching : .preparing,
+            activity: archiving ? "Reading archive version" : launchOnly ? "Preparing launch" : "Reading Git changes",
+            launchOnly: launchOnly, archiving: archiving, target: target)
         diagnostics[project.id] = []
-        logs[project.id] = "\(project.name) · \(project.scheme) · \(project.configuration)\n\(Date().formatted())\n\n"
+        logs[project.id] = ConsoleLog()
+        append("\(project.name) · \(project.scheme) · \(project.configuration)\n\(Date().formatted())\n\n", to: project.id)
         let runner = CommandRunner(); command = runner
         Task {
-            defer { activeID = nil; startedAt = nil; command = nil; buildParser = nil; launchingConsole = nil; waitingForUnlockID = nil; next() }
+            defer {
+                buildProgress[project.id]?.finishedAt = Date()
+                activeID = nil; command = nil; buildParser = nil; launchingConsole = nil; waitingForUnlockID = nil
+                next()
+            }
             do {
                 if archiving {
                     try await performArchive(project, runner: runner)
@@ -324,22 +380,27 @@ final class RunnerStore: ObservableObject {
                 guard let destination = destinations.first(where: { $0.id == project.destinationID && $0.available }) else {
                     throw RunnerError.message("Selected device is unavailable. Refresh destinations and reconnect it.")
                 }
+                let deviceStats = project.usesDeviceStats(on: destination)
                 var bundleID = project.lastBundleID ?? ""
                 var runGitState: String?
                 if !launchOnly {
-                    statuses[project.id] = "Reading changes"
                     runGitState = (try? await GitChanges.read(root: project.rootPath))?.fingerprint
                     try checkCancellation()
                     let derived = storage.deletingLastPathComponent().appendingPathComponent("DerivedData/\(project.id.uuidString)")
-                    let arguments = project.containerArguments + ["-scheme", project.scheme, "-configuration", project.configuration,
+                    var arguments = project.containerArguments + ["-scheme", project.scheme, "-configuration", project.configuration,
                         "-destination", destination.kind == .device ? "generic/platform=iOS" : "platform=iOS Simulator,id=\(destination.id)",
                         "-derivedDataPath", derived.path]
-                    statuses[project.id] = "Building"
+                    statuses[project.id] = .building
                     setPhase(.building, activity: "Preparing build", id: project.id)
-                    buildParser = BuildOutputParser()
+                    if deviceStats {
+                        append("Device Stats enabled for this Debug build.\n", to: project.id)
+                        arguments += try await DeviceStatsBuild.arguments(in: derived, runner: runner)
+                        try checkCancellation()
+                    }
+                    buildParser = buildProgress[project.id].map { BuildOutputParser(progress: $0) }
                     _ = try await execute(runner, "/usr/bin/xcodebuild", arguments + ["build"], project: project, timeout: 3600, trackBuild: true)
                     try checkCancellation()
-                    statuses[project.id] = "Locating app"
+                    statuses[project.id] = .locating
                     buildProgress[project.id]?.activity = "Locating the built application"
                     let settings = try await runner.run("/usr/bin/xcodebuild", arguments + ["-showBuildSettings", "-json"], directory: project.rootPath, mergeStandardError: false)
                     let product = try XcodeTools.appProduct(settingsText: settings)
@@ -349,22 +410,23 @@ final class RunnerStore: ObservableObject {
                     if destination.kind == .simulator { try await boot(destination, runner: runner, project: project) }
                     await disconnectConsoles(projectID: project.id, destination: destination, bundleID: bundleID)
                     try checkCancellation()
-                    statuses[project.id] = "Installing"
+                    statuses[project.id] = .installing
                     setPhase(.installing, activity: "Installing on \(destination.name)", id: project.id)
                     let install = destination.kind == .device
                         ? ["devicectl", "device", "install", "app", "--device", destination.id, "--timeout", "120", product.path]
                         : ["simctl", "install", destination.id, product.path]
-                    _ = try await withUnlockedDevice(destination, project: project, runner: runner, phase: .installing, status: "Installing") {
+                    _ = try await withUnlockedDevice(destination, project: project, runner: runner, phase: .installing, status: .installing) {
                         try await self.execute(runner, "/usr/bin/xcrun", install, project: project, timeout: 150)
                     }
                 } else if destination.kind == .simulator { try await boot(destination, runner: runner, project: project) }
                 try checkCancellation()
-                statuses[project.id] = "Launching"
+                statuses[project.id] = .launching
                 setPhase(.launching, activity: "Opening on \(destination.name)", id: project.id)
                 await disconnectConsoles(projectID: project.id, destination: destination, bundleID: bundleID)
                 try checkCancellation()
-                try await withUnlockedDevice(destination, project: project, runner: runner, phase: .launching, status: "Launching") {
-                    let console = AppConsoleSession(destination: destination, bundleID: bundleID, runSettingsKey: project.settingsKey)
+                try await withUnlockedDevice(destination, project: project, runner: runner, phase: .launching, status: .launching) {
+                    let console = AppConsoleSession(destination: destination, bundleID: bundleID,
+                                                    runSettingsKey: project.settingsKey, deviceStats: deviceStats)
                     self.consoles[project.id] = console
                     self.observeConsoleState(console, projectID: project.id)
                     self.launchingConsole = console
@@ -382,16 +444,17 @@ final class RunnerStore: ObservableObject {
                     update(project.id) {
                         $0.baseline = nil; $0.lastRunGitState = runGitState; $0.lastSuccess = Date(); $0.lastBundleID = bundleID
                         $0.lastDestinationID = destination.id; $0.lastRunSettings = project.settingsKey
+                        $0.lastRunDeviceStats = deviceStats
                     }
                 }
-                statuses[project.id] = launchOnly ? "Launched" : "Run succeeded"
+                statuses[project.id] = launchOnly ? .launched : .succeeded
                 lastFinishedID = project.id
                 append("\n✓ \(launchOnly ? "Launch" : "Build, install, and launch") succeeded.\n", to: project.id)
                 scan(project.id)
             } catch {
                 launchingConsole?.stop()
                 let cancelled = cancelRequested || error is CancellationError
-                statuses[project.id] = cancelled ? "Cancelled" : "Failed"
+                statuses[project.id] = cancelled ? .cancelled : .failed
                 if !cancelled { recordRunFailure(error, projectID: project.id) }
                 lastFinishedID = project.id
                 append("\n\(cancelled ? "Cancelled. Changes remain pending." : error.localizedDescription)\n", to: project.id)
@@ -402,20 +465,22 @@ final class RunnerStore: ObservableObject {
         let archives = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Developer/Xcode/Archives", isDirectory: true)
         let plan = ArchivePlan(project: project, archives: archives)
         try FileManager.default.createDirectory(at: plan.path.deletingLastPathComponent(), withIntermediateDirectories: true)
-        statuses[project.id] = "Reading archive version"
         let expected = try await ProjectVersion.load(project)
         try checkCancellation()
         try expected.syncForArchive()
         append(expected.editable ? "Synced version across app target configurations before archiving.\n" : "Version source is read-only; the completed archive will be checked against the displayed version.\n", to: project.id)
-        statuses[project.id] = "Archiving"
+        statuses[project.id] = .archiving
+        setPhase(.building, activity: "Preparing archive build", id: project.id)
         append("Expected version \(expected.version) (\(expected.build)).\n", to: project.id)
         append("Archive uses the scheme's Archive configuration and a generic iOS device.\n", to: project.id)
-        buildParser = BuildOutputParser()
+        buildParser = buildProgress[project.id].map { BuildOutputParser(progress: $0) }
         _ = try await execute(runner, "/usr/bin/xcodebuild", plan.arguments, project: project, timeout: 7200, trackBuild: true)
         try checkCancellation()
         try plan.validate(expectedVersion: expected.version, expectedBuild: expected.build)
         update(project.id) { $0.lastArchivePath = plan.path.path }
-        statuses[project.id] = "Archive succeeded"
+        statuses[project.id] = .openingArchive
+        setPhase(.building, activity: "Archive saved. Opening in Xcode Organizer…", id: project.id)
+        defer { statuses[project.id] = .archived }
         lastFinishedID = project.id
         append("\n✓ Archive succeeded: \(plan.path.path)\nOpening in Xcode Organizer…\n", to: project.id)
         do {
@@ -427,8 +492,8 @@ final class RunnerStore: ObservableObject {
             NSWorkspace.shared.activateFileViewerSelecting([plan.path])
         }
     }
-    func showIssues(_ projectID: UUID, filter: DiagnosticFilter = .all) {
-        issueNavigation = IssueNavigationRequest(projectID: projectID, filter: filter)
+    func showOutput(_ projectID: UUID, _ destination: OutputDestination) {
+        outputNavigation = OutputNavigationRequest(projectID: projectID, destination: destination)
     }
     private func recordRunFailure(_ error: Error, projectID: UUID) {
         var issues = diagnostics[projectID] ?? []
@@ -438,21 +503,24 @@ final class RunnerStore: ObservableObject {
             issues.append(BuildDiagnostic(severity: .error, message: String(error.localizedDescription.prefix(4000))))
         }
         diagnostics[projectID] = issues
-        showIssues(projectID, filter: .errors)
+        // Deployment failures may arrive after the compiler stream has closed.
+        buildProgress[projectID]?.errors = issues.filter { $0.severity == .error }.count
+        buildProgress[projectID]?.warnings = issues.filter { $0.severity == .warning }.count
+        showOutput(projectID, .issues(.errors))
     }
     private func observeConsoleState(_ console: AppConsoleSession, projectID: UUID) {
-        menuAppStates[projectID] = console.appState
+        appStates[projectID] = console.appState
         // Observe lifecycle only, never the high-frequency log text. Deliver after
         // the published fields settle and ignore callbacks from replaced sessions.
         consoleStateObservers[projectID] = Publishers.CombineLatest3(console.$status, console.$isRunning, console.$launched)
             .receive(on: DispatchQueue.main)
             .sink { [weak self, weak console] _ in
                 guard let self, let console, self.consoles[projectID]?.id == console.id else { return }
-                if self.menuAppStates[projectID] != console.appState { self.menuAppStates[projectID] = console.appState }
+                if self.appStates[projectID] != console.appState { self.appStates[projectID] = console.appState }
             }
     }
     private func withUnlockedDevice<T>(_ destination: RunDestination, project: TrackedProject, runner: CommandRunner,
-                                       phase: RunPhase, status: String, operation: () async throws -> T) async throws -> T {
+                                       phase: RunPhase, status: RunStatus, operation: () async throws -> T) async throws -> T {
         guard destination.kind == .device else { return try await operation() }
         defer { waitingForUnlockID = nil }
         return try await DeviceUnlockGate().perform(check: {
@@ -460,13 +528,13 @@ final class RunnerStore: ObservableObject {
         }, checkCancellation: { try self.checkCancellation() }, waiting: { remaining in
             if self.waitingForUnlockID == nil { self.append("\nDevice locked. Waiting up to two minutes for unlock…\n", to: project.id) }
             self.waitingForUnlockID = project.id
-            self.statuses[project.id] = "Waiting for device unlock"
+            self.statuses[project.id] = .locked
             self.setPhase(phase, activity: "Unlock \(destination.name) to continue · \(remaining / 60):\(String(format: "%02d", remaining % 60)) remaining", id: project.id)
         }, resuming: {
-            if self.waitingForUnlockID != nil { self.append("Device unlocked. Continuing \(status.lowercased())…\n", to: project.id) }
+            if self.waitingForUnlockID != nil { self.append("Device unlocked. Continuing \(status.rawValue.lowercased())…\n", to: project.id) }
             self.waitingForUnlockID = nil
             self.statuses[project.id] = status
-            self.setPhase(phase, activity: "\(status) on \(destination.name)", id: project.id)
+            self.setPhase(phase, activity: "\(status.rawValue) on \(destination.name)", id: project.id)
         }, operation: operation)
     }
     private func disconnectConsoles(projectID: UUID, destination: RunDestination, bundleID: String) async {
@@ -498,10 +566,7 @@ final class RunnerStore: ObservableObject {
             receiveOutput(output.drain(), projectID: project.id, trackBuild: trackBuild)
             if trackBuild {
                 buildParser?.finish()
-                if var progress = buildParser?.progress {
-                    progress.archiving = buildProgress[project.id]?.archiving ?? false
-                    buildProgress[project.id] = progress
-                }
+                if let progress = buildParser?.progress { buildProgress[project.id] = progress }
                 if let issues = buildParser?.diagnostics { diagnostics[project.id] = issues }
                 buildParser = nil
             }
@@ -513,15 +578,12 @@ final class RunnerStore: ObservableObject {
         append(text, to: projectID)
         if trackBuild {
             buildParser?.consume(text)
-            if var progress = buildParser?.progress {
-                progress.archiving = buildProgress[projectID]?.archiving ?? false
-                buildProgress[projectID] = progress
-            }
+            if let progress = buildParser?.progress { buildProgress[projectID] = progress }
             if let issues = buildParser?.diagnostics, diagnostics[projectID]?.count != issues.count { diagnostics[projectID] = issues }
         } else { buildProgress[projectID]?.lastOutput = Date() }
     }
     private func boot(_ destination: RunDestination, runner: CommandRunner, project: TrackedProject) async throws {
-        statuses[project.id] = "Starting simulator"
+        statuses[project.id] = .booting
         setPhase(buildProgress[project.id]?.launchOnly == true ? .launching : .installing,
                  activity: "Starting \(destination.name)", id: project.id)
         let response = try await runner.run("/usr/bin/xcrun", ["simctl", "list", "devices", "--json"], mergeStandardError: false)

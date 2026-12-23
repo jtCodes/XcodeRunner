@@ -7,9 +7,18 @@ struct ProjectVersion: Sendable {
     let build: String
     let file: URL
     let original: Data
-    let configurationID: String
-    let editable: Bool
-    var projectKeys: Set<String> = ["MARKETING_VERSION", "CURRENT_PROJECT_VERSION"]
+    // Each key can have a different owner, even across configurations of one target.
+    struct SettingSource: Sendable {
+        let key: String
+        let configurationID: String
+        let value: String
+        let projectLevel: Bool
+        let selected: Bool
+    }
+
+    let sources: [SettingSource]
+    var editable: Bool { unavailableReason == nil }
+    var syncsConfigurations: Bool { sources.contains { !$0.selected } }
     var plistFile: URL? = nil
     var plistOriginal: Data? = nil
     var plistKeys: Set<String> = []
@@ -39,7 +48,28 @@ struct ProjectVersion: Sendable {
         guard matches.count == 1, let id = matches.first else {
             throw RunnerError.message("Could not locate the selected configuration.")
         }
-        let local = objects[id]?["buildSettings"] as? [String: Any] ?? [:]
+        let projectList = (plist?["rootObject"] as? String).flatMap { objects[$0]?["buildConfigurationList"] as? String }
+        let projectIDs = projectList.flatMap { objects[$0]?["buildConfigurations"] as? [String] } ?? []
+
+        func source(for key: String, targetID: String) -> SettingSource? {
+            guard let name = objects[targetID]?["name"] as? String,
+                  let local = objects[targetID]?["buildSettings"] as? [String: Any],
+                  !local.keys.contains(where: { $0.hasPrefix(key + "[") }) else { return nil }
+            let ownerID: String
+            if local[key] == nil || ["$(inherited)", "${inherited}"].contains(local[key] as? String ?? "") {
+                let matching = projectIDs.filter { objects[$0]?["name"] as? String == name }
+                guard matching.count == 1, let projectID = matching.first else { return nil }
+                ownerID = projectID
+            } else {
+                ownerID = targetID
+            }
+            guard let owner = objects[ownerID]?["buildSettings"] as? [String: Any],
+                  !owner.keys.contains(where: { $0.hasPrefix(key + "[") }),
+                  let literal = owner[key] as? String, valid(literal) else { return nil }
+            return SettingSource(key: key, configurationID: ownerID, value: literal,
+                                 projectLevel: ownerID != targetID, selected: targetID == id)
+        }
+
         var info: [String: Any] = [:]
         var infoFile: URL?
         var infoData: Data?
@@ -61,7 +91,7 @@ struct ProjectVersion: Sendable {
                 info = dictionary; infoFile = url; infoData = data
             } else { reason = "The app's Info.plist could not be read. Check its path in Xcode." }
         }
-        var projectKeys: Set<String> = []
+        var sources: [SettingSource] = []
         var infoKeys: Set<String> = []
         func field(_ setting: String, _ key: String) -> String {
             let override = "INFOPLIST_KEY_" + key
@@ -79,18 +109,28 @@ struct ProjectVersion: Sendable {
                 return literal
             }
             let value = settings[setting] as? String ?? ""
-            guard (info[key] != nil || generated), valid(value), local[setting] as? String == value else {
-                reason = "\(setting) is missing, inherited, or defined in an xcconfig. Edit its source in Xcode."
+            guard info[key] != nil || generated else {
+                reason = reason ?? "Info.plist does not reference \(setting). Check \(key) in Xcode."
                 return value
             }
-            projectKeys.insert(setting)
+            for targetID in ids {
+                guard let location = source(for: setting, targetID: targetID) else {
+                    let name = objects[targetID]?["name"] as? String ?? "this configuration"
+                    reason = reason ?? "Could not locate a numeric \(setting) on the target or project for \(name). Check its source in Xcode."
+                    return value
+                }
+                guard !location.selected || location.value == value else {
+                    reason = reason ?? "Xcode resolves \(setting) to a different value in \(configuration). Check for overrides in Xcode."
+                    return value
+                }
+                sources.append(location)
+            }
             return value
         }
         let version = field("MARKETING_VERSION", "CFBundleShortVersionString")
         let build = field("CURRENT_PROJECT_VERSION", "CFBundleVersion")
         return Self(target: target, configuration: configuration, version: version, build: build,
-                    file: file, original: original, configurationID: id, editable: reason == nil,
-                    projectKeys: projectKeys, plistFile: infoFile, plistOriginal: infoData,
+                    file: file, original: original, sources: sources, plistFile: infoFile, plistOriginal: infoData,
                     plistKeys: infoKeys, unavailableReason: reason, targetConfigurationIDs: ids)
     }
 
@@ -111,42 +151,45 @@ struct ProjectVersion: Sendable {
     }
 
     func editedSource(version: String, build: String, allConfigurations: Bool = false) throws -> Data {
-        if allConfigurations, !projectKeys.isEmpty, !targetConfigurationIDs.isEmpty {
-            var result = original
-            for id in targetConfigurationIDs {
-                let scoped = Self(target: target, configuration: configuration, version: self.version, build: self.build,
-                    file: file, original: result, configurationID: id, editable: editable, projectKeys: projectKeys)
-                result = try scoped.editedSource(version: version, build: build)
-            }
-            return result
-        }
-        guard editable, Self.valid(version), Self.valid(build), let source = String(data: original, encoding: .utf8) else {
+        if let unavailableReason { throw RunnerError.message(unavailableReason) }
+        guard Self.valid(version), Self.valid(build) else {
             throw RunnerError.message("Use numeric versions with up to three components, such as 1.2.3 and 42.")
         }
-        if projectKeys.isEmpty { return original }
-        let objectPattern = "(?ms)^\\s*" + NSRegularExpression.escapedPattern(for: configurationID)
-            + #"(?: /\*[^\n]*\*/)? = \{.*?^\s{2}\};"#
-        let regex = try NSRegularExpression(pattern: objectPattern)
-        let range = NSRange(source.startIndex..., in: source)
-        let matches = regex.matches(in: source, range: range)
-        guard matches.count == 1, let match = matches.first, let objectRange = Range(match.range, in: source) else {
-            throw RunnerError.message("This project format cannot be safely edited. Change the version in Xcode.")
+        let edits = sources.filter { allConfigurations || $0.selected }
+        guard !edits.isEmpty else { return original }
+        guard var source = String(data: original, encoding: .utf8) else {
+            throw RunnerError.message("The project file is not UTF-8.")
         }
-        var object = String(source[objectRange])
-        for (key, value) in [("MARKETING_VERSION", version), ("CURRENT_PROJECT_VERSION", build)] where projectKeys.contains(key) {
-            let setting = try NSRegularExpression(pattern: "(?m)^(\\s*" + key + #" = )\"?[0-9.]+\"?;"#)
-            guard setting.numberOfMatches(in: object, range: NSRange(object.startIndex..., in: object)) == 1 else {
-                throw RunnerError.message("A target configuration has inherited or unsupported version settings. No changes were saved. Sync the version settings in Xcode.")
+        let values = ["MARKETING_VERSION": version, "CURRENT_PROJECT_VERSION": build]
+        for (id, settings) in Dictionary(grouping: edits, by: \.configurationID) {
+            let pattern = #"(?ms)^([ \t]*)"# + NSRegularExpression.escapedPattern(for: id)
+                + #"(?: /\*[^\n]*\*/)?[ \t]*=[ \t]*\{.*?^\1\};"#
+            let matches = try NSRegularExpression(pattern: pattern).matches(in: source, range: NSRange(source.startIndex..., in: source))
+            guard matches.count == 1, let match = matches.first, let objectRange = Range(match.range, in: source) else {
+                throw RunnerError.message("This project format cannot be safely edited. Change the version in Xcode.")
             }
-            guard let match = setting.firstMatch(in: object, range: NSRange(object.startIndex..., in: object)),
-                  let full = Range(match.range, in: object), let prefix = Range(match.range(at: 1), in: object) else {
-                throw RunnerError.message("Could not locate version setting.")
+            var object = String(source[objectRange])
+            for setting in settings {
+                guard let value = values[setting.key], value != setting.value else { continue }
+                let pattern = #"(?m)^[ \t]*"# + setting.key + #"[ \t]*=[ \t]*"?([0-9.]+)"?[ \t]*;"#
+                let matches = try NSRegularExpression(pattern: pattern).matches(in: object, range: NSRange(object.startIndex..., in: object))
+                guard matches.count == 1, let match = matches.first,
+                      let number = Range(match.range(at: 1), in: object), object[number] == setting.value else {
+                    throw RunnerError.message("Could not safely locate \(setting.key). No changes were saved.")
+                }
+                object.replaceSubrange(number, with: value)
             }
-            object.replaceSubrange(full, with: String(object[prefix]) + value + ";")
+            source.replaceSubrange(objectRange, with: object)
         }
-        let result = source.replacingCharacters(in: objectRange, with: object)
-        let data = Data(result.utf8)
-        _ = try PropertyListSerialization.propertyList(from: data, format: nil)
+        let data = Data(source.utf8)
+        let updated = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        let objects = updated?["objects"] as? [String: [String: Any]]
+        for edit in edits {
+            let settings = objects?[edit.configurationID]?["buildSettings"] as? [String: Any]
+            guard settings?[edit.key] as? String == values[edit.key] else {
+                throw RunnerError.message("Could not verify \(edit.key). No changes were saved.")
+            }
+        }
         return data
     }
 
@@ -178,9 +221,16 @@ struct ProjectVersion: Sendable {
     }
 
     var saveDescription: String {
-        if projectKeys.isEmpty { return "Saves to Info.plist. This file may be shared by configurations or targets." }
-        if plistKeys.isEmpty { return "Saves to all configurations of this app target, including the configuration used for Archive." }
-        return "Saves to all configurations of this app target and Info.plist. The plist may be shared by other configurations or targets."
+        var notes: [String] = []
+        if syncsConfigurations { notes.append("Saves across all configurations of this app.") }
+        let shared = Set(sources.filter(\.projectLevel).map(\.key))
+        if !shared.isEmpty {
+            let fields = shared.count == 2 ? "version and build number" :
+                shared.contains("MARKETING_VERSION") ? "version" : "build number"
+            notes.append("Changing the project-level \(fields) affects every target that inherits it.")
+        }
+        if !plistKeys.isEmpty { notes.append("Info.plist may be shared by other configurations or targets.") }
+        return notes.joined(separator: " ")
     }
 
     func syncForArchive() throws {

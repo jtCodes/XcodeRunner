@@ -3,10 +3,14 @@ import Foundation
 enum DiagnosticSeverity: String, Sendable { case warning, error }
 enum DiagnosticFilter: String, CaseIterable { case all = "All", errors = "Errors", warnings = "Warnings" }
 
-struct IssueNavigationRequest {
+enum OutputDestination {
+    case build, console, issues(DiagnosticFilter)
+}
+
+struct OutputNavigationRequest {
     let id = UUID()
     let projectID: UUID
-    let filter: DiagnosticFilter
+    let destination: OutputDestination
 }
 
 struct BuildDiagnostic: Identifiable, Equatable, Sendable {

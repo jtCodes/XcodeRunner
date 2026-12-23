@@ -15,6 +15,19 @@ final class CommandRunner: @unchecked Sendable {
         if let running { Self.stop(running, signal: stopSignal) }
     }
 
+    // Signal only the live console bridge. It forwards SIGTERM to the attached
+    // app and stays connected to report the exit. Never escalate to SIGKILL.
+    func requestTermination() throws {
+        try lock.withLock {
+            guard !cancelled, let process, process.isRunning, process.processIdentifier > 0 else {
+                throw RunnerError.message("The console is no longer connected.")
+            }
+            guard kill(process.processIdentifier, SIGTERM) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        }
+    }
+
     private static func stop(_ process: Process, signal: Int32 = SIGTERM) {
         guard process.isRunning else { return }
         let pid = process.processIdentifier

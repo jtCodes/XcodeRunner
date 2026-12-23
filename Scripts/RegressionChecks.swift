@@ -46,6 +46,59 @@ struct RegressionChecks {
         try require(toolsRejected, "Command Line Tools alone cannot masquerade as Xcode for archive opening")
     }
 
+    static func projectLevelVersionChecks(package: URL, original: Data, settings: [String: Any]) throws {
+        let file = package.appendingPathComponent("project.pbxproj")
+        func read(_ settings: [String: Any], configuration: String = "Debug") throws -> ProjectVersion {
+            try ProjectVersion.read(settings: settings, target: "XcodeRunner", path: package.path, configuration: configuration)
+        }
+        let targetVersion = settings["MARKETING_VERSION"] as! String
+        let targetBuild = settings["CURRENT_PROJECT_VERSION"] as! String
+        let originalText = String(decoding: original, as: UTF8.self)
+        let projectValues = """
+        MARKETING_VERSION = "1.2.3";
+                        CURRENT_PROJECT_VERSION = 17;
+                        ALWAYS_SEARCH_USER_PATHS = NO;
+        """
+        // The app overrides only the version. Both configurations inherit the shared build.
+        let mixed = originalText.replacingOccurrences(of: "CURRENT_PROJECT_VERSION = \(targetBuild);", with: "")
+            .replacingOccurrences(of: "ALWAYS_SEARCH_USER_PATHS = NO;", with: projectValues)
+        try Data(mixed.utf8).write(to: file)
+        var effective = settings
+        effective["CURRENT_PROJECT_VERSION"] = "17"
+        let model = try read(effective)
+        try require(model.editable && model.syncsConfigurations && model.saveDescription.contains("project-level build number"),
+                    "Inherited build is editable and identifies shared scope")
+        let bumped = try model.editedSource(version: "2.3.4", build: "18")
+        try bumped.write(to: file)
+        effective["MARKETING_VERSION"] = "2.3.4"
+        effective["CURRENT_PROJECT_VERSION"] = "18"
+        try read(effective).syncForArchive()
+        let synced = try String(contentsOf: file, encoding: .utf8)
+        try require(synced == mixed.replacingOccurrences(of: "CURRENT_PROJECT_VERSION = 17;", with: "CURRENT_PROJECT_VERSION = 18;")
+            .replacingOccurrences(of: "MARKETING_VERSION = \(targetVersion);", with: "MARKETING_VERSION = 2.3.4;"),
+            "Archive sync updates exact owners and preserves shadowed project values")
+
+        let shared = mixed.replacingOccurrences(of: "MARKETING_VERSION = \(targetVersion);", with: "MARKETING_VERSION = \"$(inherited)\";")
+        try Data(shared.utf8).write(to: file)
+        effective["MARKETING_VERSION"] = "1.2.3"
+        effective["CURRENT_PROJECT_VERSION"] = "17"
+        let projectOnly = try read(effective, configuration: "Release")
+        try require(projectOnly.editable && projectOnly.sources.count == 4 && projectOnly.sources.allSatisfy(\.projectLevel),
+                    "Project owns both keys for both configurations")
+        try projectOnly.save(version: "1.3.0", build: "19")
+        let saved = try String(contentsOf: file, encoding: .utf8)
+        try require(saved == shared.replacingOccurrences(of: "\"1.2.3\"", with: "\"1.3.0\"")
+            .replacingOccurrences(of: "CURRENT_PROJECT_VERSION = 17;", with: "CURRENT_PROJECT_VERSION = 19;"),
+            "Project-only save preserves quoting, inheritance and unrelated bytes")
+
+        let overridden = try read(effective)
+        try require(!overridden.editable, "A resolved value that differs from the underlying literal stays read-only")
+        let unsupported = shared.replacingOccurrences(of: "\"$(inherited)\"", with: "\"$(CUSTOM_VERSION)\"")
+        try Data(unsupported.utf8).write(to: file)
+        let blocked = try read(effective)
+        try require(!blocked.editable, "Unsupported target expressions cannot fall through to shared project values")
+    }
+
     static func main() async throws {
         try await archiveHandoffChecks()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("XcodeRunner-check-" + UUID().uuidString)
@@ -59,10 +112,13 @@ struct RegressionChecks {
             let settings = object["buildSettings"] as? [String: Any]
             return object["name"] as? String == "Debug" && settings?["MARKETING_VERSION"] != nil
         }!.key
-        let versionFile = root.appendingPathComponent("version.pbxproj")
-        try versionOriginal.write(to: versionFile)
-        let versionModel = ProjectVersion(target: "App", configuration: "Debug", version: "1.0", build: "1",
-            file: versionFile, original: versionOriginal, configurationID: versionID, editable: true)
+        let versionPackage = root.appendingPathComponent("VersionFixture.xcodeproj")
+        try FileManager.default.createDirectory(at: versionPackage, withIntermediateDirectories: true)
+        let projectFile = versionPackage.appendingPathComponent("project.pbxproj")
+        try versionOriginal.write(to: projectFile)
+        let localSettings = versionObjects[versionID]!["buildSettings"] as! [String: Any]
+        let versionModel = try ProjectVersion.read(settings: localSettings, target: "XcodeRunner",
+            path: versionPackage.path, configuration: "Debug")
         let versionEdited = try versionModel.editedSource(version: "2.3.4", build: "42")
         let editedPlist = try PropertyListSerialization.propertyList(from: versionEdited, format: nil) as! [String: Any]
         let editedObjects = editedPlist["objects"] as! [String: [String: Any]]
@@ -73,17 +129,14 @@ struct RegressionChecks {
         try require(NSDictionary(dictionary: expectedObjects).isEqual(to: editedObjects), "Other targets and configurations remain intact")
         try require(ProjectVersion.bumped("1.2.3", component: 1) == "1.3.0" && ProjectVersion.bumped("42") == "43", "Version bumps reset lower components and increment builds")
         try require(!ProjectVersion.valid("$(INHERITED)") && !ProjectVersion.valid("1.2; injected"), "Reject expressions and nonnumeric versions")
-        try Data("changed".utf8).write(to: versionFile)
+        try Data("changed".utf8).write(to: projectFile)
         do {
             try versionModel.save(version: "2.3.4", build: "42")
             throw RunnerError.message("FAIL: stale version editor overwrote project")
         } catch {
-            let preserved = try String(contentsOf: versionFile, encoding: .utf8)
+            let preserved = try String(contentsOf: projectFile, encoding: .utf8)
             try require(preserved == "changed", "External edits prevent version save")
         }
-        let versionPackage = root.appendingPathComponent("VersionFixture.xcodeproj")
-        try FileManager.default.createDirectory(at: versionPackage, withIntermediateDirectories: true)
-        let projectFile = versionPackage.appendingPathComponent("project.pbxproj")
         try versionOriginal.write(to: projectFile)
         let infoFile = root.appendingPathComponent("VersionInfo.plist")
         let mixedInfo = try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "$(MARKETING_VERSION)", "CFBundleVersion": "1", "Unrelated": "preserve me"], format: .xml, options: 0)
@@ -91,7 +144,7 @@ struct RegressionChecks {
         let fixtureMarketingVersion = (versionObjects[versionID]!["buildSettings"] as! [String: Any])["MARKETING_VERSION"] as! String
         var fixtureSettings: [String: Any] = ["PROJECT_DIR": root.path, "INFOPLIST_FILE": "VersionInfo.plist", "MARKETING_VERSION": fixtureMarketingVersion, "CURRENT_PROJECT_VERSION": "Marketing Version"]
         let mixedVersion = try ProjectVersion.read(settings: fixtureSettings, target: "XcodeRunner", path: versionPackage.path, configuration: "Debug")
-        try require(mixedVersion.editable && mixedVersion.build == "1" && mixedVersion.projectKeys == ["MARKETING_VERSION"] && mixedVersion.plistKeys == ["CFBundleVersion"], "Mixed plist/build-settings versions remain editable despite unused nonnumeric build setting")
+        try require(mixedVersion.editable && mixedVersion.build == "1" && Set(mixedVersion.sources.map(\.key)) == ["MARKETING_VERSION"] && mixedVersion.plistKeys == ["CFBundleVersion"], "Mixed plist/build-settings versions remain editable despite unused nonnumeric build setting")
         try mixedVersion.save(version: "2.0.0", build: "2")
         let syncedProject = try PropertyListSerialization.propertyList(from: Data(contentsOf: projectFile), format: nil) as! [String: Any]
         let syncedObjects = syncedProject["objects"] as! [String: [String: Any]]
@@ -107,7 +160,7 @@ struct RegressionChecks {
         let hardcoded = try PropertyListSerialization.data(fromPropertyList: ["CFBundleShortVersionString": "1.1", "CFBundleVersion": "1"], format: .binary, options: 0)
         try hardcoded.write(to: infoFile)
         let literalVersion = try ProjectVersion.read(settings: fixtureSettings, target: "XcodeRunner", path: versionPackage.path, configuration: "Debug")
-        try require(literalVersion.editable && literalVersion.projectKeys.isEmpty && literalVersion.version == "1.1", "Literal plist versions can be edited")
+        try require(literalVersion.editable && literalVersion.sources.isEmpty && literalVersion.version == "1.1", "Literal plist versions can be edited")
         let beforeLiteralSave = try Data(contentsOf: projectFile)
         try literalVersion.save(version: "1.2", build: "3")
         let afterLiteralSave = try Data(contentsOf: projectFile)
@@ -133,9 +186,9 @@ struct RegressionChecks {
             let configSettings = preflightObjects[id]!["buildSettings"] as! [String: Any]
             try require(configSettings["MARKETING_VERSION"] as? String == "2.26.2", "Archive preflight syncs a previous Debug-only bump before building Release")
         }
+        try projectLevelVersionChecks(package: versionPackage, original: versionOriginal, settings: localSettings)
         try FileManager.default.removeItem(at: versionPackage)
         try FileManager.default.removeItem(at: infoFile)
-        try FileManager.default.removeItem(at: versionFile)
         let archiveRoot = root.appendingPathComponent("Archives")
         let archiveProject = TrackedProject(containerPath: root.appendingPathComponent("App With Spaces.xcworkspace").path,
             rootPath: root.path, schemes: ["App iOS"], scheme: "App iOS", configuration: "Debug", destinationID: "simulator-id")
@@ -413,6 +466,23 @@ struct RegressionChecks {
         let sourceFiles = try SourceSnapshot.capture(root: imports.path)
         try require(sourceFiles["Suite/Combined.xcworkspace/contents.xcworkspacedata"] != nil, "A symlink does not hide neighboring directories from source tracking")
 
+        let start = Date(timeIntervalSince1970: 123)
+        let archiveProgress = BuildProgress(phase: .building, archiving: true, startedAt: start, target: "Demo · Archive")
+        var archiveParser = BuildOutputParser(progress: archiveProgress)
+        archiveParser.consume("CodeSign /tmp/Demo.app\n")
+        var finished = archiveParser.progress
+        try require(finished.phases == [.building] && finished.failureTitle == "Archive failed"
+            && finished.target == archiveProgress.target, "Archive output preserves the single stage and target")
+        try require(finished.elapsed(at: start.addingTimeInterval(64)) == "1:04", "Elapsed time includes preparation")
+        finished.finishedAt = start.addingTimeInterval(78)
+        try require(finished.elapsed(at: start.addingTimeInterval(300)) == "1:18", "Completed duration stays fixed")
+        let relaunch = BuildProgress(phase: .launching, launchOnly: true)
+        try require(relaunch.phases == [.launching] && relaunch.failureTitle == "Launch failed", "Relaunch only shows launch")
+        let install = BuildProgress(phase: .installing)
+        try require(install.phases == RunPhase.allCases && install.failureTitle == "Install failed", "Run failure identifies the phase")
+        try require(!RunStatus.queued.showsProgress && !RunStatus.ready.showsProgress && RunStatus.cancelled.showsProgress
+            && !RunStatus.cancelled.isSuccess, "Queue and readiness hide old progress, cancellation keeps the interrupted step")
+
         var parser = BuildOutputParser()
         parser.consume("SwiftCom")
         try require(parser.progress.activities == 0, "Partial output waits for a whole line")
@@ -437,7 +507,8 @@ struct RegressionChecks {
         try require(deviceAck.launched, "Chunked device console confirmation")
         var simAck = ConsoleLaunchAcknowledgement(kind: .simulator, bundleID: "example.app")
         simAck.consume("other.app: 123\nexample.app: 456\n")
-        try require(simAck.launched, "Simulator PID confirms the selected app")
+        simAck.consume("example.app: 789\n")
+        try require(simAck.launched && simAck.simulatorPID == 456, "Only the launch acknowledgement sets the simulator PID")
         var falseAck = ConsoleLaunchAcknowledgement(kind: .simulator, bundleID: "example.app")
         falseAck.consume("other.app: 123\nexample.app: error\n")
         try require(!falseAck.launched, "Unrelated simulator output cannot confirm launch")
@@ -450,6 +521,7 @@ struct RegressionChecks {
         try require(orderedDevices.map(\.id) == ["phone", "off", "sim"], "Real devices precede simulators, with available devices first")
         let deviceCommand = ConsoleLaunchCommand.make(destination: phone, bundleID: "example.app")
         try require(deviceCommand.arguments.contains("--console") && deviceCommand.arguments.contains("{\"OS_ACTIVITY_DT_MODE\":\"enable\"}"), "Device launch enables console and framework logging")
+        try testAppStats(phone: phone)
         var decoder = UTF8OutputDecoder()
         let unicode = "SwiftUI 🐱 日本語\n"
         var decoded = ""
@@ -477,6 +549,20 @@ struct RegressionChecks {
         issuesParser.finish()
         issuesParser.finish()
         try require(issuesParser.diagnostics.count == 2 && issuesParser.progress.warnings == 1 && issuesParser.progress.errors == 1, "Chunked and unterminated diagnostics are deduplicated, with matching issue counts")
+
+        var log = ConsoleLog()
+        let received = Date(timeIntervalSince1970: 1_700_000_000)
+        log.append("Loading 🐱", receivedAt: received)
+        let originalTime = log.formatted.prefix(14)
+        log.append("…\n\n2026-12-23 16:39:", receivedAt: received.addingTimeInterval(1))
+        log.append("22.039258-0500 ANIGO[42:10] Ready\n12:34:56 Done")
+        try require(log.formatted == originalTime + "Loading 🐱…\n\n16:39:22.039  ANIGO[42:10] Ready\n12:34:56.000  Done",
+                    "Split lines retain their arrival time, use source timestamps once and keep blank lines empty")
+        try require(log.raw.contains("2026-12-23 16:39:22.039258-0500"), "Copy All retains the original timestamp")
+        log.append("\n" + String(repeating: "row\n", count: 64_000) + "last")
+        try require(log.raw.count == 200_000 && log.formatted.hasSuffix("  last") &&
+                    log.raw.filter { $0 == "\n" }.count == log.formatted.filter { $0 == "\n" }.count,
+                    "Trimming keeps the raw and timestamped log buffers aligned")
 
         let appendUpdate = ConsoleTextUpdate.between("old\n", and: "old\nnew 🐱\n")
         try require(!appendUpdate.replacesAll && appendUpdate.removedPrefix == 0 && appendUpdate.appended == "new 🐱\n", "Live output appends without rebuilding existing text")
@@ -511,6 +597,61 @@ struct RegressionChecks {
         print("PASS: snapshots, persistence, devices, products, recursive import, streamed build progress, live console lifecycle, unlock wait/retry/timeout, UTF-8, literal arguments, and cancellation")
     }
     @MainActor
+    static func testAppStats(phone: RunDestination) throws {
+        var project = TrackedProject(containerPath: "Example.xcodeproj", rootPath: "/tmp")
+        try require(!project.usesDeviceStats(on: phone), "Device stats require opt-in")
+        project.deviceStatsEnabled = true
+        let simulator = RunDestination(id: "sim", name: "Simulator", kind: .simulator, available: true, detail: "")
+        try require(project.usesDeviceStats(on: phone) && !project.usesDeviceStats(on: simulator), "Only device builds link the reporter")
+        project.configuration = "Release"
+        try require(!project.usesDeviceStats(on: phone), "Release builds exclude the reporter")
+        let command = ConsoleLaunchCommand.make(destination: phone, bundleID: "test", deviceStats: true)
+        try require(command.arguments.contains { $0.contains("XCODERUNNER_DEVICE_STATS") && $0.contains("OS_ACTIVITY_DT_MODE") },
+                    "The stats launch flag preserves framework logging")
+
+        let first = SimulatorCounters(start: 123, cpu: 10, time: 30, footprint: 100)
+        let next = SimulatorCounters(start: 123, cpu: 310, time: 230, footprint: 150)
+        let reused = SimulatorCounters(start: 124, cpu: 310, time: 230, footprint: 180)
+        try require(next.change(since: first) == AppResourceStats(cpuPercent: 150, footprintBytes: 150),
+                    "CPU time uses elapsed ticks and supports multiple busy cores")
+        try require(reused.change(since: first) == nil && first.change(since: first) == nil, "Reject PID reuse and zero durations")
+
+        var stream = DeviceStatsStream()
+        var sample: AppResourceStats?
+        var visible = ""
+        for byte in "begin\u{1e}XCR1:123:44000000\r\nend\n".utf8 {
+            visible += stream.consume(String(UnicodeScalar(byte)), latest: &sample)
+        }
+        try require(visible == "beginend\n" && sample == AppResourceStats(cpuPercent: 12.3, footprintBytes: 44000000),
+                    "Fragmented reporter lines are consumed without changing ordinary output")
+        let mixed = stream.consume("🐱\n\u{1e}XCR1:bad\n\u{1e}XCR1:40:500\n\u{1e}XCR1:50:600\n\u{1e}partial", latest: &sample)
+        try require(mixed + stream.finish() == "🐱\n\u{1e}XCR1:bad\n\u{1e}partial" && sample?.footprintBytes == 600,
+                    "Keep malformed and unfinished records, and use the latest valid sample")
+        for record in ["[XCR1:213:900]\r\r\n", "\u{1e}XCR1:213:900\r\r\n", "XCR1:213:900\r\n"] {
+            sample = nil
+            var output = ""
+            for byte in ("before" + record + "after").utf8 {
+                output += stream.consume(String(UnicodeScalar(byte)), latest: &sample)
+            }
+            try require(output + stream.finish() == "beforeafter" && sample == AppResourceStats(cpuPercent: 21.3, footprintBytes: 900),
+                        "Decode split device records across local and remote terminal line endings")
+        }
+        let feed = AppStatsFeed()
+        let now = ContinuousClock.now
+        feed.begin(at: now)
+        try require(feed.state == .waiting, "An enabled session shows that it is waiting for its first sample")
+        feed.expireIfNeeded(at: now + .seconds(6))
+        try require(feed.state == .unavailable, "Missing initial sample is visible")
+        let value = AppResourceStats(cpuPercent: 10, footprintBytes: 1024)
+        feed.receive(value)
+        try require(feed.latest == value, "Live stats recover after a timeout")
+        feed.expireIfNeeded(at: .now + .seconds(7))
+        try require(feed.state == .unavailable && feed.latest == nil, "Expired readings never remain visible")
+        feed.clear()
+        try require(feed.state == .inactive, "Session exit clears the stats state")
+    }
+
+    @MainActor
     static func testConsoleSessions(phone: RunDestination, directory: String) async throws {
         let command = ConsoleLaunchCommand(executable: "/bin/sh", arguments: ["-c",
             "printf 'Waiting for the application to terminate\n'; sleep 0.2; printf 'SwiftUI sample warning\n'; sleep 10"], environment: [:])
@@ -520,6 +661,11 @@ struct RegressionChecks {
         try require(console.appState == .starting, "Unconfirmed launch has a starting indicator")
         try await console.waitForLaunch(timeout: .seconds(3))
         try require(console.appState == .running, "Confirmed live console shows a running indicator")
+        try require(RunStatus.succeeded.displaying(console.appState) == .running
+            && RunStatus.launched.displaying(console.appState) == .running, "Run and Launch Again follow the live process")
+        for status in [RunStatus.queued, .building, .archiving, .archived, .failed, .cancelled] {
+            try require(status.displaying(console.appState) == status, "An earlier app cannot mask a new operation or its result")
+        }
         try require(console.isRunning && console.launched, "Launch completes while the console remains live for queued runs")
         try await Task.sleep(for: .milliseconds(400))
         try require(console.text.contains("SwiftUI sample warning"), "App output continues after launch confirmation")
@@ -527,7 +673,31 @@ struct RegressionChecks {
         try require(console.text.isEmpty, "Clear removes retained output")
         await console.stopAndWait()
         try require(console.appState == .unknown, "Disconnect must not falsely report that the app exited")
+        try require(RunStatus.succeeded.displaying(console.appState) == .disconnected, "Disconnect is distinct from app exit")
         try require(!console.isRunning && console.status == "Disconnected", "Console disconnect cleans up the long-lived process")
+        for kind in [RunDestination.Kind.device, .simulator] {
+            let target = RunDestination(id: "fixture", name: "Test", kind: kind, available: true, detail: "")
+            let confirmation = kind == .device ? "Waiting for the application to terminate" : "example.app: 123"
+            let bridge = ConsoleLaunchCommand(executable: "/bin/sh", arguments: ["-c", """
+                trap 'echo received-termination; exit 0' TERM
+                echo '\(confirmation)'
+                for i in 1 2 3 4 5 6 7 8 9 10; do sleep 0.1; done
+                exit 1
+                """], environment: [:])
+            let attached = AppConsoleSession(destination: target, bundleID: "example.app", launchCommand: bridge)
+            attached.start(directory: directory)
+            try await attached.waitForLaunch(timeout: .seconds(3))
+            try attached.requestAppTermination()
+            try attached.requestAppTermination()
+            let stopping = RunStatus.succeeded.displaying(attached.appState)
+            try require(stopping == .stoppingApp && stopping.didLaunch, "Stop waits for exit while preserving the completed launch")
+            let deadline = ContinuousClock.now + .seconds(3)
+            while attached.isRunning && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(50)) }
+            try require(attached.appState == .exited && attached.text.contains("received-termination"),
+                        "Stop forwards SIGTERM and drains the \(kind) console before reporting exit")
+            try require(attached.text.components(separatedBy: "Requested app termination").count == 2,
+                        "Repeated Stop must not send multiple termination requests")
+        }
         let exiting = AppConsoleSession(destination: phone, bundleID: "example.app",
             launchCommand: ConsoleLaunchCommand(executable: "/bin/sh", arguments: ["-c",
                 "printf 'Waiting for the application to terminate\n'; sleep 0.2"], environment: [:]))
@@ -536,6 +706,9 @@ struct RegressionChecks {
         let exitDeadline = ContinuousClock.now + .seconds(3)
         while exiting.isRunning && ContinuousClock.now < exitDeadline { try await Task.sleep(for: .milliseconds(50)) }
         try require(exiting.appState == .exited, "Normal app exit updates the indicator to exited")
+        let afterExit = RunStatus.succeeded.displaying(exiting.appState)
+        try require(afterExit == .exited && afterExit.isSuccess && afterExit.didLaunch
+            && RunStatus.launched.displaying(exiting.appState) == .exited, "Exit keeps launch complete and console accessible")
         let failed = AppConsoleSession(destination: phone, bundleID: "example.app",
             launchCommand: ConsoleLaunchCommand(executable: "/usr/bin/false", arguments: [], environment: [:]))
         failed.start(directory: directory)

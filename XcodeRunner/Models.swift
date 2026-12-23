@@ -16,6 +16,11 @@ struct TrackedProject: Identifiable, Codable, Sendable {
     var lastDestinationID: String?
     var lastRunSettings: String?
     var lastRunGitState: String?
+    var deviceStatsEnabled: Bool?
+    var lastRunDeviceStats: Bool?
+    func usesDeviceStats(on destination: RunDestination) -> Bool {
+        deviceStatsEnabled == true && configuration == "Debug" && destination.kind == .device
+    }
     var name: String { URL(fileURLWithPath: containerPath).deletingPathExtension().lastPathComponent }
     var containerArguments: [String] {
         [containerPath.hasSuffix(".xcworkspace") ? "-workspace" : "-project", containerPath]

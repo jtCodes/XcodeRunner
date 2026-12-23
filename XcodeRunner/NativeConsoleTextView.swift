@@ -6,13 +6,24 @@ import AppKit
 struct NativeConsoleTextView: NSViewRepresentable {
     let text: String
     let follow: Bool
-    let onScrollAway: () -> Void
     var accessibilityLabel = "Log output"
+
+    private static let font = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    private static let paragraph: NSParagraphStyle = {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = 2
+        style.headIndent = ("00:00:00.000  " as NSString).size(withAttributes: [.font: font]).width
+        return style
+    }()
+
+    private static let prefix = try! NSRegularExpression(
+        pattern: #"^\d\d:\d\d:\d\d\.\d{3}  (?:[^\[\r\n]{1,100}\[\d+:\d+\])?"#,
+        options: .anchorsMatchLines)
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
     func makeNSView(context: Context) -> NSScrollView {
-        let scroll = ConsoleScrollView()
+        let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
         scroll.autohidesScrollers = true
@@ -29,13 +40,13 @@ struct NativeConsoleTextView: NSViewRepresentable {
         textView.autoresizingMask = [.width]
         textView.minSize = .zero
         textView.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
-        textView.textContainerInset = NSSize(width: 16, height: 12)
+        textView.textContainerInset = NSSize(width: 16, height: 4)
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.containerSize = NSSize(width: scroll.contentSize.width, height: CGFloat.greatestFiniteMagnitude)
         textView.textContainer?.lineFragmentPadding = 0
         textView.layoutManager?.allowsNonContiguousLayout = true
-        textView.font = .monospacedSystemFont(ofSize: 11, weight: .regular)
-        textView.textColor = .textColor
+        textView.font = Self.font
+        textView.textColor = .labelColor
         textView.backgroundColor = .textBackgroundColor
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
@@ -46,86 +57,61 @@ struct NativeConsoleTextView: NSViewRepresentable {
         textView.allowsUndo = false
         textView.setAccessibilityLabel(accessibilityLabel)
         scroll.documentView = textView
-        context.coordinator.onScrollAway = onScrollAway
-        scroll.onScrollAway = { [weak coordinator = context.coordinator] in coordinator?.scheduleScrollAway() }
-        context.coordinator.observe(scroll)
         return scroll
     }
 
     func updateNSView(_ scroll: NSScrollView, context: Context) {
         guard let textView = scroll.documentView as? NSTextView, let storage = textView.textStorage else { return }
         let coordinator = context.coordinator
-        coordinator.isApplyingUpdate = true
-        defer { coordinator.isApplyingUpdate = false }
-        coordinator.onScrollAway = onScrollAway
         textView.setAccessibilityLabel(accessibilityLabel)
         let changed = coordinator.previous != text
         let resumed = follow && !coordinator.followed
         coordinator.followed = follow
         guard changed || resumed else { return }
+        // Measure before appending. Scrolling away only unpins the viewport,
+        // so new lines still arrive and reaching the end naturally re-pins it.
+        let viewport = scroll.contentView.bounds
+        let atEnd = viewport.maxY >= textView.bounds.maxY - 16
+        let shouldScroll = follow && (resumed || atEnd || coordinator.previous.isEmpty)
         if changed {
             let update = ConsoleTextUpdate.between(coordinator.previous, and: text)
             let selection = textView.selectedRange()
             storage.beginEditing()
             if update.removedPrefix > 0 { storage.deleteCharacters(in: NSRange(location: 0, length: update.removedPrefix)) }
             if !update.appended.isEmpty {
+                let start = storage.length
                 storage.append(NSAttributedString(string: update.appended, attributes: [
-                    .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .regular),
-                    .foregroundColor: NSColor.textColor
+                    .font: Self.font,
+                    .paragraphStyle: Self.paragraph,
+                    .foregroundColor: NSColor.labelColor
                 ]))
+                // The previous batch may have ended halfway through a timestamp.
+                let lineStart = (text as NSString).lineRange(for: NSRange(location: start, length: 0)).location
+                let changedLines = NSRange(location: lineStart, length: storage.length - lineStart)
+                Self.prefix.enumerateMatches(in: text, range: changedLines) { match, _, _ in
+                    if let match { storage.addAttribute(.foregroundColor, value: NSColor.secondaryLabelColor, range: match.range) }
+                }
             }
             storage.endEditing()
             // Preserve selection across appends and bounded-buffer prefix trims.
             let start = update.replacesAll ? 0 : min(storage.length, max(0, selection.location - update.removedPrefix))
             let end = update.replacesAll ? 0 : min(storage.length, max(start, NSMaxRange(selection) - update.removedPrefix))
-            textView.setSelectedRange(NSRange(location: start, length: end - start))
+            let adjusted = NSRange(location: start, length: end - start)
+            if textView.selectedRange() != adjusted { textView.setSelectedRange(adjusted) }
             coordinator.previous = text
         }
-        if follow { textView.scrollRangeToVisible(NSRange(location: storage.length, length: 0)) }
+        if shouldScroll { textView.scrollRangeToVisible(NSRange(location: storage.length, length: 0)) }
+        if resumed {
+            // SwiftUI may supply the initial text before the viewport has a size.
+            DispatchQueue.main.async { [weak textView, weak coordinator] in
+                guard let textView, coordinator?.followed == true, let storage = textView.textStorage else { return }
+                textView.scrollRangeToVisible(NSRange(location: storage.length, length: 0))
+            }
+        }
     }
-
-    static func dismantleNSView(_ nsView: NSScrollView, coordinator: Coordinator) { coordinator.stopObserving() }
 
     final class Coordinator {
         var previous = ""
         var followed = false
-        var onScrollAway: (() -> Void)?
-        private var observer: NSObjectProtocol?
-        var isApplyingUpdate = false
-        private var scrollCallbackPending = false
-        private var active = true
-        func scheduleScrollAway() {
-            guard active, followed, !isApplyingUpdate, !scrollCallbackPending else { return }
-            scrollCallbackPending = true
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.scrollCallbackPending = false
-                guard self.active, self.followed, !self.isApplyingUpdate else { return }
-                self.onScrollAway?()
-            }
-        }
-        func observe(_ scroll: NSScrollView) {
-            observer = NotificationCenter.default.addObserver(forName: NSScrollView.didLiveScrollNotification,
-                object: scroll, queue: .main) { [weak self, weak scroll] _ in
-                    guard let scroll, let document = scroll.documentView,
-                          scroll.contentView.bounds.maxY < document.bounds.maxY - 2 else { return }
-                    self?.scheduleScrollAway()
-                }
-        }
-        func stopObserving() {
-            active = false
-            onScrollAway = nil
-            if let observer { NotificationCenter.default.removeObserver(observer) }
-            observer = nil
-        }
-        deinit { stopObserving() }
-    }
-}
-
-private final class ConsoleScrollView: NSScrollView {
-    var onScrollAway: (() -> Void)?
-    override func scrollWheel(with event: NSEvent) {
-        if event.scrollingDeltaY > 0 { onScrollAway?() }
-        super.scrollWheel(with: event)
     }
 }

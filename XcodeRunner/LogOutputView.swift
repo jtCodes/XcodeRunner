@@ -1,63 +1,110 @@
 import SwiftUI
 import AppKit
 
-/// One viewer for both build/deployment output and live app output.
-struct LogOutputView: View {
-    let text: String
-    let status: String
-    let symbol: String
-    var live = false
-    let placeholder: String
-    var clear: (() -> Void)?
-    var disconnect: (() -> Void)?
-    @State private var filter = ""
-    @State private var follow = true
-    @State private var pausedText: String?
+/// Pausing freezes just the displayed snapshot. Capture continues in the session.
+struct LogDisplay {
+    var filter = ""
+    var pausedLog: ConsoleLog?
+    var following: Bool { pausedLog == nil }
 
-    private var visible: String { ConsoleText.filtered(follow ? text : pausedText ?? text, query: filter) }
+    func visible(_ log: ConsoleLog) -> String {
+        ConsoleText.filtered((pausedLog ?? log).formatted, query: filter)
+    }
+}
+
+struct LogControls: View {
+    @Binding var display: LogDisplay
+    let log: () -> ConsoleLog
+    let console: AppConsoleSession?
+    @FocusState private var focused: Bool
+
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Label(status, systemImage: symbol).lineLimit(1)
-                    .foregroundStyle(live ? Color.green : Color.secondary).help(status)
-                Spacer(minLength: 8)
-                TextField("Filter logs", text: $filter).textFieldStyle(.roundedBorder).frame(width: 180)
-                Button(follow ? "Pause Scrolling" : "Resume", systemImage: follow ? "pause" : "play") {
-                    if follow { pause() } else { pausedText = nil; follow = true }
-                }.buttonStyle(.plain)
-                Button { copy(visible) } label: {
-                    Image(systemName: "doc.on.doc").frame(width: 24, height: 24).contentShape(Rectangle())
-                }.buttonStyle(.plain).help("Copy visible logs").disabled(visible.isEmpty)
-                Menu {
-                    Button("Copy All Logs") { copy(text) }.disabled(text.isEmpty)
-                    if let clear {
-                        Button("Clear", systemImage: "trash") { clear(); pausedText = follow ? nil : "" }
+        HStack(spacing: 3) {
+            HStack(spacing: 5) {
+                Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+                TextField("Filter", text: $display.filter)
+                    .textFieldStyle(.plain).focused($focused)
+                    .accessibilityLabel("Filter logs")
+                if !display.filter.isEmpty {
+                    Button { display.filter = "" } label: {
+                        Image(systemName: "xmark.circle.fill").foregroundStyle(.secondary)
                     }
-                    if let disconnect {
-                        Divider()
-                        Button("Disconnect Console", systemImage: "stop", action: disconnect).disabled(!live)
+                    .help("Clear filter").accessibilityLabel("Clear filter")
+                }
+            }
+            .font(.callout)
+            .padding(.horizontal, 8)
+            .frame(minWidth: 68, maxWidth: 180, minHeight: 24)
+            .background(.quaternary.opacity(0.6), in: RoundedRectangle(cornerRadius: 7))
+            .overlay(RoundedRectangle(cornerRadius: 7).strokeBorder(focused ? Color.accentColor : .clear))
+            .contentShape(Rectangle())
+            .onTapGesture { focused = true }
+            .padding(.trailing, 3)
+
+            let pauseTitle = display.following ? "Pause output" : "Resume output"
+            Button {
+                display.pausedLog = display.following ? log() : nil
+            } label: {
+                Image(systemName: display.following ? "pause.fill" : "play.fill")
+                    .foregroundStyle(display.following ? Color.secondary : .orange)
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .modifier(ProjectControlHover())
+            .help(pauseTitle).accessibilityLabel(pauseTitle)
+            Button { copy(display.visible(log())) } label: {
+                Image(systemName: "doc.on.doc")
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .modifier(ProjectControlHover())
+            .help("Copy visible logs").accessibilityLabel("Copy visible logs")
+            Menu {
+                Button("Copy All Logs", systemImage: "doc.on.doc") { copy(log().raw) }
+                if let console {
+                    Button("Clear Console", systemImage: "trash") {
+                        console.clear()
+                        if !display.following { display.pausedLog = ConsoleLog() }
                     }
-                } label: {
-                    Image(systemName: "ellipsis").frame(width: 24, height: 24).contentShape(Rectangle())
-                }.menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-            }.font(.caption).padding(.horizontal, 24).frame(height: 32)
-            NativeConsoleTextView(
-                text: visible.isEmpty ? (filter.isEmpty ? placeholder : "No matching log lines.") : visible,
-                follow: follow,
-                onScrollAway: pause,
-                accessibilityLabel: status
-            )
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .clipped()
+                    Divider()
+                    Button("Disconnect Console", systemImage: "stop", action: console.stop)
+                        .disabled(!console.isRunning)
+                }
+            } label: {
+                Image(systemName: "ellipsis").frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .menuStyle(.button).menuIndicator(.hidden).fixedSize()
+            .modifier(ProjectControlHover())
+            .accessibilityLabel("Log actions").help("Log actions")
         }
+        .buttonStyle(.plain)
+        .font(.callout)
     }
-    private func pause() {
-        guard follow else { return }
-        pausedText = text
-        follow = false
-    }
+
     private func copy(_ text: String) {
+        guard !text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
+    }
+}
+
+struct LogOutputView: View {
+    let log: ConsoleLog
+    let status: String
+    let placeholder: String
+    @Binding var display: LogDisplay
+
+    var body: some View {
+        let visible = display.visible(log)
+        ZStack {
+            NativeConsoleTextView(text: visible, follow: display.following, accessibilityLabel: status)
+            .padding(.vertical, 6)
+            if visible.isEmpty {
+                Text(display.filter.isEmpty ? placeholder : "No matching log lines.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .allowsHitTesting(false)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .background(Color(nsColor: .textBackgroundColor))
+        .clipped()
     }
 }

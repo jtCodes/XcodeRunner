@@ -1,0 +1,51 @@
+// Compiled as a single object for opt-in physical-device Debug builds only.
+#include <dispatch/dispatch.h>
+#include <mach/mach.h>
+#include <poll.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/resource.h>
+#include <time.h>
+#include <unistd.h>
+
+static dispatch_source_t timer;
+static uint64_t previousTime, previousCPU;
+
+static void sample(void *unused) {
+    struct rusage usage;
+    if (getrusage(RUSAGE_SELF, &usage)) return;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000;
+    uint64_t cpu = (usage.ru_utime.tv_sec + usage.ru_stime.tv_sec) * 1000000ULL
+                 + usage.ru_utime.tv_usec + usage.ru_stime.tv_usec;
+    uint64_t elapsed = previousTime ? now - previousTime : 0, used = cpu - previousCPU;
+    previousTime = now;
+    previousCPU = cpu;
+    if (!elapsed) return;
+
+    task_vm_info_data_t vm;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &count) != KERN_SUCCESS
+        || count < TASK_VM_INFO_REV1_COUNT) return;
+
+    // Prefer the diagnostic stream. Some apps redirect stdout after launch.
+    // Don't permanently disable sampling if a descriptor is temporarily unavailable.
+    struct pollfd outputs[] = {{STDERR_FILENO, POLLOUT, 0}, {STDOUT_FILENO, POLLOUT, 0}};
+    if (poll(outputs, 2, 0) < 1) return;
+    char line[96];
+    int length = snprintf(line, sizeof(line), "[XCR1:%llu:%llu]\n",
+                          used * 1000 / elapsed, (uint64_t)vm.phys_footprint);
+    if (length <= 0 || length >= sizeof(line)) return;
+    for (int i = 0; i < 2; i++) {
+        if (outputs[i].revents == POLLOUT && write(outputs[i].fd, line, length) >= 0) break;
+    }
+}
+
+__attribute__((constructor)) static void startStats(void) {
+    if (!getenv("XCODERUNNER_DEVICE_STATS")) return;
+    timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0,
+                                   dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    if (!timer) return;
+    dispatch_source_set_event_handler_f(timer, sample);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC, 100 * NSEC_PER_MSEC);
+    dispatch_resume(timer);
+}
