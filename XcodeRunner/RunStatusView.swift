@@ -72,6 +72,7 @@ struct RunStatusView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .caption2) private var timerWidth: CGFloat = 80
     let status: RunStatus
+    var stats: AppStatsFeed?
     let progress: BuildProgress?
     let lastSuccess: Date?
     let queuePosition: Int?
@@ -190,7 +191,14 @@ struct RunStatusView: View {
                 HStack(spacing: 12) {
                     icon(size: 34)
                     VStack(alignment: .leading, spacing: 3) {
-                        heading(compact: false).fixedSize()
+                        HStack(spacing: 14) {
+                            heading(compact: false).fixedSize()
+                            if let stats {
+                                // Pick the panel layout independently of the changing digit count.
+                                ResourceReadout(feed: stats)
+                                    .frame(idealWidth: 190, maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
                         subtitle.lineLimit(1).frame(idealWidth: 290, alignment: .leading)
                     }
                     .frame(minWidth: 290, maxWidth: .infinity, alignment: .leading)
@@ -200,6 +208,7 @@ struct RunStatusView: View {
                     HStack(spacing: 8) {
                         icon(size: 24)
                         heading(compact: true)
+                        if let stats { ResourceReadout(feed: stats) }
                         Spacer(minLength: 0)
                         timer(at: date)
                     }
@@ -319,6 +328,62 @@ struct RunStatusView: View {
         }
         .help("Show \(filter.rawValue.lowercased())")
         .accessibilityLabel(label)
+    }
+}
+
+private struct ResourceReadout: View {
+    @ObservedObject var feed: AppStatsFeed
+
+    var body: some View {
+        switch feed.state {
+        case .inactive:
+            EmptyView()
+        case .waiting, .unavailable:
+            let waiting = feed.state == .waiting
+            let message = waiting ? "Waiting for stats…" : "Stats unavailable"
+            ViewThatFits(in: .horizontal) {
+                Text(message).fixedSize()
+                Text(waiting ? "Stats…" : "No stats").fixedSize()
+            }
+            .font(.callout).foregroundStyle(.secondary)
+            .help(waiting ? "Waiting for the first CPU and memory sample."
+                  : "No CPU or memory sample arrived in the last six seconds. Readings resume automatically.")
+        case .live(let stats):
+            let cpu = stats.cpuPercent.formatted(.number.precision(.fractionLength(1))) + "%"
+            let memory = "\(stats.footprintBytes / 1_000_000) MB"
+            ViewThatFits(in: .horizontal) {
+                readings(cpu, memory, labeled: true)
+                readings(cpu, memory, labeled: false)
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(cpu)
+                    Text(memory)
+                }.font(.caption.weight(.semibold).monospacedDigit()).fixedSize()
+                Image(systemName: "cpu")
+            }
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("CPU \(cpu), memory \(memory)")
+            .help("CPU \(cpu) · Memory footprint \(memory)\n100% CPU is one fully used core.")
+        }
+    }
+
+    private func readings(_ cpu: String, _ memory: String, labeled: Bool) -> some View {
+        HStack(spacing: 10) {
+            metric("CPU", value: cpu, labeled: labeled)
+            Divider().frame(height: 13)
+            metric("Memory", value: memory, labeled: labeled)
+        }
+        // Reserve space after both readings so larger values don't hide the labels.
+        .frame(minWidth: labeled ? 214 : 132, alignment: .leading)
+        .fixedSize()
+    }
+
+    private func metric(_ label: LocalizedStringKey, value: String, labeled: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 5) {
+            if labeled { Text(label).font(.callout).foregroundStyle(.secondary) }
+            Text(value).font(.body.weight(.semibold).monospacedDigit())
+        }
     }
 }
 

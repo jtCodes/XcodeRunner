@@ -68,6 +68,14 @@ Saving preserves project and XML plist formatting, keeps binary plists in their 
 
 Choose **Archive & Open** from the scheme and configuration menu or the app’s Run menu (⇧⌘B). Before building, archiving synchronizes editable app version settings across the target’s configurations, including earlier bumps saved only to Debug. Archiving uses the selected scheme’s Archive configuration and a generic iOS device, independent of the Run configuration/device. Output, clickable diagnostics, progress, and Stop share the existing build pipeline. Completed app archives are saved under `~/Library/Developer/Xcode/Archives` and checked against the displayed app version/build before opening in Xcode for validation/distribution; **Open Last Archive in Xcode** retries opening the saved result. Archiving does not install, launch, upload, or change the Git list or last successful run fingerprint. Only one build/archive runs at a time; archive requires an idle queue.
 
+## Running app statistics
+
+The Running panel shows the latest CPU and physical memory footprint sample every two seconds. CPU is averaged over the interval, with 100% representing one fully occupied core. The footprint is in decimal MB. The display clears when the console disconnects or the app exits.
+
+- Simulator runs use the app PID from the launch acknowledgement and macOS process counters. The console checks the start time to reject reused PIDs.
+- On a physical device, enable **Device Stats (Debug)** in the scheme menu and run a **Debug** build. XcodeRunner compiles a small C reporter in its own DerivedData folder and passes it to the app linker for that build. The reporter starts only with the launch environment flag. Its samples travel over the existing console connection and are removed before logs are stored. Missing readings expire after six seconds.
+- The toggle is stored per project. Changing it requires a new device build before Launch Again is available for that configuration. Disable it and run again to build without the reporter. The app's source, project settings, Release builds, and archives remain unchanged.
+
 ## Output panel
 
 Build, Console, and Issues share one toolbar and retain separate scroll positions when switching tabs. Build and Console each keep their own filter and pause state until the next build or console session. Scrolling up leaves capture and display live while holding the reading position. Scrolling to the bottom follows new lines again. Only the Pause button freezes the displayed log. Resume catches up with the latest output.

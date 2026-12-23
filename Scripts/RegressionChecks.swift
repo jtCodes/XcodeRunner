@@ -507,7 +507,8 @@ struct RegressionChecks {
         try require(deviceAck.launched, "Chunked device console confirmation")
         var simAck = ConsoleLaunchAcknowledgement(kind: .simulator, bundleID: "example.app")
         simAck.consume("other.app: 123\nexample.app: 456\n")
-        try require(simAck.launched, "Simulator PID confirms the selected app")
+        simAck.consume("example.app: 789\n")
+        try require(simAck.launched && simAck.simulatorPID == 456, "Only the launch acknowledgement sets the simulator PID")
         var falseAck = ConsoleLaunchAcknowledgement(kind: .simulator, bundleID: "example.app")
         falseAck.consume("other.app: 123\nexample.app: error\n")
         try require(!falseAck.launched, "Unrelated simulator output cannot confirm launch")
@@ -520,6 +521,7 @@ struct RegressionChecks {
         try require(orderedDevices.map(\.id) == ["phone", "off", "sim"], "Real devices precede simulators, with available devices first")
         let deviceCommand = ConsoleLaunchCommand.make(destination: phone, bundleID: "example.app")
         try require(deviceCommand.arguments.contains("--console") && deviceCommand.arguments.contains("{\"OS_ACTIVITY_DT_MODE\":\"enable\"}"), "Device launch enables console and framework logging")
+        try testAppStats(phone: phone)
         var decoder = UTF8OutputDecoder()
         let unicode = "SwiftUI 🐱 日本語\n"
         var decoded = ""
@@ -594,6 +596,61 @@ struct RegressionChecks {
         catch is CancellationError { }
         print("PASS: snapshots, persistence, devices, products, recursive import, streamed build progress, live console lifecycle, unlock wait/retry/timeout, UTF-8, literal arguments, and cancellation")
     }
+    @MainActor
+    static func testAppStats(phone: RunDestination) throws {
+        var project = TrackedProject(containerPath: "Example.xcodeproj", rootPath: "/tmp")
+        try require(!project.usesDeviceStats(on: phone), "Device stats require opt-in")
+        project.deviceStatsEnabled = true
+        let simulator = RunDestination(id: "sim", name: "Simulator", kind: .simulator, available: true, detail: "")
+        try require(project.usesDeviceStats(on: phone) && !project.usesDeviceStats(on: simulator), "Only device builds link the reporter")
+        project.configuration = "Release"
+        try require(!project.usesDeviceStats(on: phone), "Release builds exclude the reporter")
+        let command = ConsoleLaunchCommand.make(destination: phone, bundleID: "test", deviceStats: true)
+        try require(command.arguments.contains { $0.contains("XCODERUNNER_DEVICE_STATS") && $0.contains("OS_ACTIVITY_DT_MODE") },
+                    "The stats launch flag preserves framework logging")
+
+        let first = SimulatorCounters(start: 123, cpu: 10, time: 30, footprint: 100)
+        let next = SimulatorCounters(start: 123, cpu: 310, time: 230, footprint: 150)
+        let reused = SimulatorCounters(start: 124, cpu: 310, time: 230, footprint: 180)
+        try require(next.change(since: first) == AppResourceStats(cpuPercent: 150, footprintBytes: 150),
+                    "CPU time uses elapsed ticks and supports multiple busy cores")
+        try require(reused.change(since: first) == nil && first.change(since: first) == nil, "Reject PID reuse and zero durations")
+
+        var stream = DeviceStatsStream()
+        var sample: AppResourceStats?
+        var visible = ""
+        for byte in "begin\u{1e}XCR1:123:44000000\r\nend\n".utf8 {
+            visible += stream.consume(String(UnicodeScalar(byte)), latest: &sample)
+        }
+        try require(visible == "beginend\n" && sample == AppResourceStats(cpuPercent: 12.3, footprintBytes: 44000000),
+                    "Fragmented reporter lines are consumed without changing ordinary output")
+        let mixed = stream.consume("🐱\n\u{1e}XCR1:bad\n\u{1e}XCR1:40:500\n\u{1e}XCR1:50:600\n\u{1e}partial", latest: &sample)
+        try require(mixed + stream.finish() == "🐱\n\u{1e}XCR1:bad\n\u{1e}partial" && sample?.footprintBytes == 600,
+                    "Keep malformed and unfinished records, and use the latest valid sample")
+        for record in ["[XCR1:213:900]\r\r\n", "\u{1e}XCR1:213:900\r\r\n", "XCR1:213:900\r\n"] {
+            sample = nil
+            var output = ""
+            for byte in ("before" + record + "after").utf8 {
+                output += stream.consume(String(UnicodeScalar(byte)), latest: &sample)
+            }
+            try require(output + stream.finish() == "beforeafter" && sample == AppResourceStats(cpuPercent: 21.3, footprintBytes: 900),
+                        "Decode split device records across local and remote terminal line endings")
+        }
+        let feed = AppStatsFeed()
+        let now = ContinuousClock.now
+        feed.begin(at: now)
+        try require(feed.state == .waiting, "An enabled session shows that it is waiting for its first sample")
+        feed.expireIfNeeded(at: now + .seconds(6))
+        try require(feed.state == .unavailable, "Missing initial sample is visible")
+        let value = AppResourceStats(cpuPercent: 10, footprintBytes: 1024)
+        feed.receive(value)
+        try require(feed.latest == value, "Live stats recover after a timeout")
+        feed.expireIfNeeded(at: .now + .seconds(7))
+        try require(feed.state == .unavailable && feed.latest == nil, "Expired readings never remain visible")
+        feed.clear()
+        try require(feed.state == .inactive, "Session exit clears the stats state")
+    }
+
     @MainActor
     static func testConsoleSessions(phone: RunDestination, directory: String) async throws {
         let command = ConsoleLaunchCommand(executable: "/bin/sh", arguments: ["-c",

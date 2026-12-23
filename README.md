@@ -21,6 +21,8 @@ Xcode still handles project setup, signing configuration, debugger sessions, and
 
 ## Resource use
 
+While an app is running, CPU usage and memory footprint appear beside **Running**. Simulator readings are automatic. For an iPhone or iPad, choose **Device Stats (Debug)** in the scheme menu, select **Debug**, then press **⌘R**. This links a small reporter into the device build without editing the project. Turn it off and rebuild to remove the reporter. Release builds and archives are unaffected.
+
 In one development-session snapshot on November 16, 2026:
 
 | Running software | Physical memory footprint |

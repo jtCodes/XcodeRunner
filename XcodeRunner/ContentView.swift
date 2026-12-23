@@ -214,6 +214,7 @@ struct ContentView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         RunStatusView(status: status,
+                            stats: status == .running ? store.consoles[project.id]?.stats : nil,
                             progress: status.showsProgress ? store.buildProgress[project.id] : nil,
                             lastSuccess: project.lastSuccess,
                             queuePosition: store.queue.firstIndex(of: project.id).map { $0 + 1 },
@@ -273,6 +274,12 @@ struct ContentView: View {
                 settingsMenu("Configuration", selection: binding(project, \.configuration),
                              choices: project.configurations)
                     .disabled(locked || discovering)
+                Toggle("Device Stats (Debug)", isOn: Binding(
+                    get: { project.deviceStatsEnabled == true },
+                    set: { enabled in store.update(project.id) { $0.deviceStatsEnabled = enabled } }
+                ))
+                .help("Link a CPU and memory reporter on the next physical-device Debug run. Simulator stats are automatic.")
+                .disabled(locked)
                 Divider()
                 RunActionsMenu(store: store, project: project)
                 Divider()

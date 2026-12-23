@@ -288,7 +288,9 @@ final class RunnerStore: ObservableObject {
         }
     }
     func canLaunch(_ project: TrackedProject) -> Bool {
-        canRun(project) && project.lastBundleID != nil && project.lastRunSettings == project.settingsKey
+        guard let destination = destinations.first(where: { $0.id == project.destinationID }),
+              project.usesDeviceStats(on: destination) == (project.lastRunDeviceStats == true) else { return false }
+        return canRun(project) && project.lastBundleID != nil && project.lastRunSettings == project.settingsKey
             && project.lastRunGitState != nil && gitStates[project.id] == project.lastRunGitState && scanErrors[project.id] == nil
     }
     var canRunSelectedProject: Bool { selected.map(canRun) ?? false }
@@ -378,17 +380,23 @@ final class RunnerStore: ObservableObject {
                 guard let destination = destinations.first(where: { $0.id == project.destinationID && $0.available }) else {
                     throw RunnerError.message("Selected device is unavailable. Refresh destinations and reconnect it.")
                 }
+                let deviceStats = project.usesDeviceStats(on: destination)
                 var bundleID = project.lastBundleID ?? ""
                 var runGitState: String?
                 if !launchOnly {
                     runGitState = (try? await GitChanges.read(root: project.rootPath))?.fingerprint
                     try checkCancellation()
                     let derived = storage.deletingLastPathComponent().appendingPathComponent("DerivedData/\(project.id.uuidString)")
-                    let arguments = project.containerArguments + ["-scheme", project.scheme, "-configuration", project.configuration,
+                    var arguments = project.containerArguments + ["-scheme", project.scheme, "-configuration", project.configuration,
                         "-destination", destination.kind == .device ? "generic/platform=iOS" : "platform=iOS Simulator,id=\(destination.id)",
                         "-derivedDataPath", derived.path]
                     statuses[project.id] = .building
                     setPhase(.building, activity: "Preparing build", id: project.id)
+                    if deviceStats {
+                        append("Device Stats enabled for this Debug build.\n", to: project.id)
+                        arguments += try await DeviceStatsBuild.arguments(in: derived, runner: runner)
+                        try checkCancellation()
+                    }
                     buildParser = buildProgress[project.id].map { BuildOutputParser(progress: $0) }
                     _ = try await execute(runner, "/usr/bin/xcodebuild", arguments + ["build"], project: project, timeout: 3600, trackBuild: true)
                     try checkCancellation()
@@ -417,7 +425,8 @@ final class RunnerStore: ObservableObject {
                 await disconnectConsoles(projectID: project.id, destination: destination, bundleID: bundleID)
                 try checkCancellation()
                 try await withUnlockedDevice(destination, project: project, runner: runner, phase: .launching, status: .launching) {
-                    let console = AppConsoleSession(destination: destination, bundleID: bundleID, runSettingsKey: project.settingsKey)
+                    let console = AppConsoleSession(destination: destination, bundleID: bundleID,
+                                                    runSettingsKey: project.settingsKey, deviceStats: deviceStats)
                     self.consoles[project.id] = console
                     self.observeConsoleState(console, projectID: project.id)
                     self.launchingConsole = console
@@ -435,6 +444,7 @@ final class RunnerStore: ObservableObject {
                     update(project.id) {
                         $0.baseline = nil; $0.lastRunGitState = runGitState; $0.lastSuccess = Date(); $0.lastBundleID = bundleID
                         $0.lastDestinationID = destination.id; $0.lastRunSettings = project.settingsKey
+                        $0.lastRunDeviceStats = deviceStats
                     }
                 }
                 statuses[project.id] = launchOnly ? .launched : .succeeded
