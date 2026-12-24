@@ -3,7 +3,8 @@ import AppKit
 import Combine
 
 @MainActor
-final class RunnerStore: ObservableObject {
+final class RunnerStore: ObservableObject, CompanionStore {
+    let companion = CompanionHost()
     @Published var projects: [TrackedProject] = []
     private static let lastProjectKey = "XcodeRunner.lastSelectedProjectID"
     @Published var selection: UUID? {
@@ -16,9 +17,9 @@ final class RunnerStore: ObservableObject {
         }
     }
     @Published var destinations: [RunDestination] = []
-    @Published var changes: [UUID: [FileChange]] = [:]
+    @Published private(set) var gitSnapshots: [UUID: GitChanges.Snapshot] = [:]
+    @Published private(set) var gitOperation: (id: UUID, title: String)?
     @Published private(set) var gitRevisions: [UUID: UUID] = [:]
-    @Published private(set) var gitBranches: [UUID: String] = [:]
     @Published var scanErrors: [UUID: String] = [:]
     @Published private(set) var statuses: [UUID: RunStatus] = [:]
     @Published var logs: [UUID: ConsoleLog] = [:]
@@ -45,7 +46,6 @@ final class RunnerStore: ObservableObject {
     @Published var deviceMessage: String?
     private var watchers: [UUID: ProjectWatcher] = [:]
     private var watcherRoots: [UUID: [String]] = [:]
-    private var gitStates: [UUID: String] = [:]
     private var foregroundObserver: AnyCancellable?
     private var scanTasks: [UUID: Task<Void, Never>] = [:]
     private var scanAgain: Set<UUID> = []
@@ -154,19 +154,20 @@ final class RunnerStore: ObservableObject {
         return project.id
     }
     func removableProjectIDs(from ids: Set<UUID>) -> Set<UUID> {
-        ids.intersection(projects.map(\.id)).filter { $0 != activeID && !queue.contains($0) }
+        ids.intersection(projects.map(\.id)).filter { $0 != activeID && $0 != gitOperation?.id && !queue.contains($0) }
     }
     func remove(_ id: UUID) { removeProjects([id]) }
     func removeProjects(_ ids: Set<UUID>) {
         let removable = removableProjectIDs(from: ids)
         guard !removable.isEmpty else { return }
         for id in removable {
+            companion.unshare(id)
             consoles[id]?.stop(); consoles[id] = nil
             consoleStateObservers[id] = nil; appStates[id] = nil
             if lastFinishedID == id { lastFinishedID = nil }
-            watchers[id] = nil; watcherRoots[id] = nil; gitStates[id] = nil; scanTasks[id]?.cancel(); scanTasks[id] = nil
+            watchers[id] = nil; watcherRoots[id] = nil; scanTasks[id]?.cancel(); scanTasks[id] = nil
             scanAgain.remove(id)
-            changes[id] = nil; gitRevisions[id] = nil; gitBranches[id] = nil; logs[id] = nil; runIDs[id] = nil; scanErrors[id] = nil
+            gitSnapshots[id] = nil; gitRevisions[id] = nil; logs[id] = nil; runIDs[id] = nil; scanErrors[id] = nil
             statuses[id] = nil; buildProgress[id] = nil; diagnostics[id] = nil; recommendedSchemes[id] = nil
         }
         projects.removeAll { removable.contains($0.id) }
@@ -179,7 +180,7 @@ final class RunnerStore: ObservableObject {
         watcherRoots[project.id] = roots
         watchers[project.id] = ProjectWatcher(roots: roots) { [weak self] in self?.scan(project.id) }
     }
-    func scan(_ id: UUID) {
+    func scan(_ id: UUID, immediate: Bool = false) {
         guard let project = projects.first(where: { $0.id == id }) else { return }
         if scanTasks[id] != nil { scanAgain.insert(id); return }
         scanTasks[id] = Task {
@@ -188,24 +189,62 @@ final class RunnerStore: ObservableObject {
                 if scanAgain.remove(id) != nil { scan(id) }
             }
             do {
-                try await Task.sleep(for: .milliseconds(300))
+                if !immediate { try await Task.sleep(for: .milliseconds(300)) }
                 let snapshot = try await GitChanges.read(root: project.rootPath)
                 guard !Task.isCancelled, projects.contains(where: { $0.id == id }) else { return }
-                if changes[id] != snapshot.changes || gitStates[id] != snapshot.fingerprint {
+                if gitSnapshots[id]?.changes != snapshot.changes || gitSnapshots[id]?.fingerprint != snapshot.fingerprint
+                    || gitSnapshots[id]?.branch != snapshot.branch || gitSnapshots[id]?.head != snapshot.head {
                     gitRevisions[id] = UUID()
                 }
-                changes[id] = snapshot.changes
-                gitBranches[id] = snapshot.branch
-                gitStates[id] = snapshot.fingerprint
+                gitSnapshots[id] = snapshot
                 scanErrors[id] = nil
                 watch(project, gitDirectory: snapshot.gitDirectory)
             } catch {
                 guard !Task.isCancelled else { return }
-                changes[id] = nil; gitStates[id] = nil; gitBranches[id] = nil
+                gitSnapshots[id] = nil
                 scanErrors[id] = error.localizedDescription
             }
         }
     }
+    func refreshCompanionProjects(_ ids: Set<UUID>) async {
+        // A scan already in progress may have read Git before the phone returned.
+        for id in ids { await scanTasks[id]?.value }
+        for id in ids { scan(id, immediate: true) }
+        for id in ids { await scanTasks[id]?.value }
+    }
+
+    func canEditGit(_ id: UUID) -> Bool {
+        guard gitOperation == nil, let snapshot = gitSnapshots[id],
+              !queue.contains(where: { $0 == id || gitSnapshots[$0]?.repository == snapshot.repository })
+        else { return false }
+        guard let activeID else { return true }
+        guard let running = gitSnapshots[activeID] else { return false }
+        return activeID != id && running.repository != snapshot.repository
+    }
+
+    func performGit(_ action: GitAction, for id: UUID, snapshot: GitChanges.Snapshot) async -> Bool {
+        guard canEditGit(id) else { return false }
+        gitOperation = (id, action.title)
+        defer { gitOperation = nil; next() }
+        var succeeded = false
+        do {
+            try await GitRepository(snapshot: snapshot).perform(action)
+            succeeded = true
+        } catch {
+            // Remotes can include credentials. Never display embedded URL credentials.
+            message = error.localizedDescription.replacingOccurrences(
+                of: #"(?i)(https?://)[^/\s]+@"#, with: "$1", options: .regularExpression)
+        }
+        // Drain any scan started by filesystem events before enabling another write.
+        let related = Set(gitSnapshots.filter { $0.value.repository == snapshot.repository }.keys).union([id])
+        for projectID in related {
+            await scanTasks[projectID]?.value
+            scan(projectID, immediate: true)
+        }
+        for projectID in related { await scanTasks[projectID]?.value }
+        return succeeded
+    }
+
     func refreshSchemes(_ id: UUID, reportErrors: Bool = true) async {
         guard let project = projects.first(where: { $0.id == id }), !discovering.contains(id) else { return }
         discovering.insert(id)
@@ -263,11 +302,11 @@ final class RunnerStore: ObservableObject {
         return appStates[project.id]
     }
     func canRun(_ project: TrackedProject) -> Bool {
-        activeID != project.id && !queue.contains(project.id) && appState(for: project) != .stopping
+        gitOperation == nil && activeID != project.id && !queue.contains(project.id) && appState(for: project) != .stopping
             && readiness(project) == .ready
     }
     func canArchive(_ project: TrackedProject) -> Bool {
-        activeID == nil && queue.isEmpty && !discovering.contains(project.id)
+        gitOperation == nil && activeID == nil && queue.isEmpty && !discovering.contains(project.id)
             && !project.scheme.isEmpty && project.schemes.contains(project.scheme)
     }
     func archive(_ project: TrackedProject) {
@@ -291,7 +330,7 @@ final class RunnerStore: ObservableObject {
         guard let destination = destinations.first(where: { $0.id == project.destinationID }),
               project.usesDeviceStats(on: destination) == (project.lastRunDeviceStats == true) else { return false }
         return canRun(project) && project.lastBundleID != nil && project.lastRunSettings == project.settingsKey
-            && project.lastRunGitState != nil && gitStates[project.id] == project.lastRunGitState && scanErrors[project.id] == nil
+            && project.lastRunGitState != nil && gitSnapshots[project.id]?.fingerprint == project.lastRunGitState && scanErrors[project.id] == nil
     }
     var canRunSelectedProject: Bool { selected.map(canRun) ?? false }
     func runSelectedProject() {
@@ -304,7 +343,7 @@ final class RunnerStore: ObservableObject {
     }
     func unqueue(_ id: UUID) { queue.removeAll { $0 == id } }
     private func next() {
-        guard activeID == nil, !queue.isEmpty else { return }
+        guard gitOperation == nil, activeID == nil, !queue.isEmpty else { return }
         let id = queue.removeFirst()
         guard let project = projects.first(where: { $0.id == id }) else { next(); return }
         start(project, launchOnly: false)
@@ -337,6 +376,7 @@ final class RunnerStore: ObservableObject {
     }
 
     func shutdown() {
+        companion.stop()
         queue.removeAll()
         cancelActiveOperation()
         for console in consoles.values { console.stop() }

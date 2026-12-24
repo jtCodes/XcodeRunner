@@ -3,12 +3,11 @@ import AppKit
 
 struct ContentView: View {
     @EnvironmentObject private var store: RunnerStore
-    @State private var showChanges = true
-    @State private var reviewVisible = false
     @State private var reviewChange: FileChange?
     @State private var showDestinations = false
     @State private var toolbarWidths = ToolbarWidths(available: 660)
     @State private var selectedProjectIDs: Set<UUID> = []
+    @State private var scrollerStyle = NSScroller.preferredScrollerStyle
 
     var body: some View {
         NavigationSplitView {
@@ -18,9 +17,13 @@ struct ContentView: View {
                 let status = store.status(for: project)
                 HSplitView {
                     dashboard(project, status: status).frame(minWidth: 320)
-                    if reviewVisible, let change = reviewChange {
-                        GitReviewView(store: store, project: project, change: change) { reviewVisible = false }
-                            .id("\(project.id)|\(change.path)")
+                    if let change = reviewChange, store.gitSnapshots[project.id]?.changes.contains(where: { $0.path == change.path }) == true {
+                        // Keep the split pane stable while the file-specific review resets.
+                        Color(nsColor: .textBackgroundColor)
+                            .overlay {
+                                GitReviewView(store: store, project: project, change: change) { reviewChange = nil }
+                                    .id("\(project.id)|\(change.path)")
+                            }
                             .frame(minWidth: 360, idealWidth: 620, maxWidth: 1200)
                     }
                 }
@@ -61,6 +64,11 @@ struct ContentView: View {
             } else {
                 title
             }
+            ToolbarItem(placement: .navigation) {
+                if let project = store.selected {
+                    CompanionSharingControl(store: store, host: store.companion, project: project)
+                }
+            }
             ToolbarItem(placement: .principal) {
                 if let project = store.selected {
                     HStack(spacing: 0) {
@@ -80,7 +88,7 @@ struct ContentView: View {
                 }
             }
         }
-        .onChange(of: store.selection) { _, _ in reviewVisible = false; reviewChange = nil }
+        .onChange(of: store.selection) { _, _ in reviewChange = nil }
         .sheet(item: $store.pendingImport) { review in
             ProjectImportReviewView(review: review, cancel: store.cancelImportReview, confirm: store.confirmImport)
                 .interactiveDismissDisabled()
@@ -118,7 +126,7 @@ struct ContentView: View {
                                 }.font(.caption)
                             }
                             Spacer(minLength: 0)
-                            let count = store.changes[project.id]?.count ?? 0
+                            let count = store.gitSnapshots[project.id]?.changes.count ?? 0
                             HStack(spacing: 4) {
                                 Image(systemName: "arrow.triangle.branch")
                                 Text("\(count)").monospacedDigit()
@@ -210,20 +218,19 @@ struct ContentView: View {
 
     private func dashboard(_ project: TrackedProject, status: RunStatus) -> some View {
         GeometryReader { geometry in
+            // Reserve the scrollbar lane for the whole dashboard, even when its content fits.
+            let gutter = scrollerStyle == .legacy ? NSScroller.scrollerWidth(for: .regular, scrollerStyle: .legacy) : 0
             VStack(spacing: 0) {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 16) {
-                        RunStatusView(status: status,
-                            stats: status == .running ? store.consoles[project.id]?.stats : nil,
-                            progress: status.showsProgress ? store.buildProgress[project.id] : nil,
-                            lastSuccess: project.lastSuccess,
-                            queuePosition: store.queue.firstIndex(of: project.id).map { $0 + 1 },
-                            firstError: status == .failed ? store.diagnostics[project.id]?.first { $0.severity == .error } : nil,
-                            showOutput: { store.showOutput(project.id, $0) })
-
-                        deviceNotice
-                        changeList(project)
-                    }.padding(16)
+                GitPanel(store: store, project: project, reviewChange: $reviewChange,
+                         contentWidth: max(0, geometry.size.width - gutter)) {
+                    RunStatusView(status: status,
+                        stats: status == .running ? store.consoles[project.id]?.stats : nil,
+                        progress: status.showsProgress ? store.buildProgress[project.id] : nil,
+                        lastSuccess: project.lastSuccess,
+                        queuePosition: store.queue.firstIndex(of: project.id).map { $0 + 1 },
+                        firstError: status == .failed ? store.diagnostics[project.id]?.first { $0.severity == .error } : nil,
+                        showOutput: { store.showOutput(project.id, $0) })
+                    deviceNotice
                 }
                 ProjectOutputView(store: store, projectID: project.id, width: geometry.size.width,
                     maximumContentHeight: max(120, geometry.size.height - 230))
@@ -231,6 +238,9 @@ struct ContentView: View {
             }
         }
         .id(project.id)
+        .onReceive(NotificationCenter.default.publisher(for: NSScroller.preferredScrollerStyleDidChangeNotification)) { _ in
+            scrollerStyle = NSScroller.preferredScrollerStyle
+        }
     }
 
     private func projectTitle(_ project: TrackedProject) -> some View {
@@ -417,91 +427,6 @@ struct ContentView: View {
         }
     }
 
-    private func changeList(_ project: TrackedProject) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                if let changes = store.changes[project.id], !changes.isEmpty {
-                    Button { showChanges.toggle() } label: {
-                        HStack(spacing: 7) {
-                            Image(systemName: showChanges ? "chevron.down" : "chevron.right")
-                                .font(.caption.weight(.semibold)).frame(width: 12)
-                            Text("Git changes").font(.headline)
-                            Text("\(changes.count)").font(.caption.monospacedDigit())
-                                .padding(.horizontal, 6).padding(.vertical, 1)
-                                .background(.quaternary, in: Capsule())
-                        }.contentShape(Rectangle())
-                    }.buttonStyle(.plain)
-                        .accessibilityValue(showChanges ? "Expanded" : "Collapsed")
-                } else {
-                    Text("Git changes").font(.headline)
-                }
-                Spacer()
-                Button { store.scan(project.id) } label: { Image(systemName: "arrow.clockwise").frame(width: 24, height: 24).contentShape(Rectangle()) }
-                    .buttonStyle(.plain).help("Refresh Git status")
-            }
-            if let error = store.scanErrors[project.id] {
-                Label(error, systemImage: "exclamationmark.triangle").font(.callout).foregroundStyle(.orange)
-            } else if let changes = store.changes[project.id] {
-                if changes.isEmpty {
-                    Label("Working tree clean", systemImage: "checkmark.circle").foregroundStyle(.secondary).padding(.vertical, 8)
-                } else if showChanges {
-                    LazyVStack(spacing: 0) {
-                        ForEach(changes) { change in
-                            Button {
-                                reviewChange = change; reviewVisible = true
-                            } label: {
-                                HStack {
-                                    Text(change.displayPath).font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                                    Spacer()
-                                    Text(change.detail).font(.caption).lineLimit(1).layoutPriority(-1)
-                                        .foregroundStyle(change.kind == "Deleted" || change.kind == "Conflict" ? Color.red : Color.secondary)
-                                    changeEditTime(change)
-                                    changeLineCounts(change)
-                                    Image(systemName: "chevron.right").font(.caption2).foregroundStyle(.secondary)
-                                }
-                                .padding(.horizontal, 6).padding(.vertical, 7)
-                                .contentShape(Rectangle())
-                                .background(reviewVisible && reviewChange?.path == change.path ? Color.accentColor.opacity(0.12) : .clear, in: RoundedRectangle(cornerRadius: 5))
-                            }.buttonStyle(.plain).help("Review changes in \(change.path)")
-                        }
-                    }
-                }
-            } else { ProgressView("Reading Git status…").controlSize(.small) }
-        }
-    }
-
-    private func changeEditTime(_ change: FileChange) -> some View {
-        Group {
-            if let date = change.lastModified {
-                TimelineView(.periodic(from: .now, by: 60)) { _ in
-                    Text(date.formatted(.relative(presentation: .numeric, unitsStyle: .abbreviated)))
-                }
-                .help("Working file edited " + date.formatted(date: .complete, time: .complete))
-                .accessibilityLabel("File edited " + date.formatted(date: .abbreviated, time: .standard))
-            } else {
-                Text("—").help("Edit time unavailable: the working file is deleted or inaccessible")
-            }
-        }
-        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-        .frame(width: 94, alignment: .trailing)
-    }
-
-    private func changeLineCounts(_ change: FileChange) -> some View {
-        Group {
-            if let stats = change.lineStats {
-                if stats.binary { Text("Binary").foregroundStyle(.secondary) }
-                else {
-                    HStack(spacing: 8) {
-                        Text("+\(stats.additions ?? 0)").foregroundStyle(.green).frame(width: 40, alignment: .trailing)
-                        Text("−\(stats.deletions ?? 0)").foregroundStyle(.red).frame(width: 40, alignment: .trailing)
-                    }.help("Added and deleted lines compared with HEAD")
-                }
-            } else { Text("—").foregroundStyle(.secondary).help("Line counts unavailable for this file") }
-        }
-        .font(.caption.monospacedDigit()).lineLimit(1).minimumScaleFactor(0.7)
-        .frame(width: 88, alignment: .trailing)
-    }
-
     private func pickerOptions(_ values: [String]) -> [String] {
         var seen: Set<String> = []
         return values.filter { !$0.isEmpty && seen.insert($0).inserted }
@@ -526,9 +451,10 @@ private struct ToolbarWidths: Equatable {
     init(available: CGFloat) {
         // At minimum width the 980 pt window can have a 320 pt sidebar.
         let extra = max(0, available - 660)
-        project = min(208, 88 + floor(extra * 0.38))
-        destination = min(204, 96 + floor(extra * 0.30))
-        settings = min(192, 120 + floor(extra * 0.20))
+        // Keep space for the fixed-width companion control, including when sharing is off.
+        project = min(208, 64 + floor(extra * 0.38))
+        destination = min(204, 80 + floor(extra * 0.30))
+        settings = min(192, 104 + floor(extra * 0.20))
         compact = available < 840
     }
 }

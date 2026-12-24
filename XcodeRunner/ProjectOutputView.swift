@@ -91,7 +91,7 @@ struct ProjectOutputView: View {
             .fixedSize()
             if tab != .issues { logStatus }
             Spacer(minLength: 0)
-            if let branch = store.gitBranches[projectID], width >= 820 || (!expanded && width >= 480) {
+            if let branch = store.gitSnapshots[projectID]?.branch, width >= 820 || (!expanded && width >= 480) {
                 Label(branch, systemImage: "arrow.triangle.branch")
                     .font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)

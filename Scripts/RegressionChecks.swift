@@ -110,7 +110,7 @@ struct RegressionChecks {
         let versionObjects = versionPlist["objects"] as! [String: [String: Any]]
         let versionID = versionObjects.first { _, object in
             let settings = object["buildSettings"] as? [String: Any]
-            return object["name"] as? String == "Debug" && settings?["MARKETING_VERSION"] != nil
+            return object["name"] as? String == "Debug" && settings?["SDKROOT"] as? String == "macosx" && settings?["MARKETING_VERSION"] != nil
         }!.key
         let versionPackage = root.appendingPathComponent("VersionFixture.xcodeproj")
         try FileManager.default.createDirectory(at: versionPackage, withIntermediateDirectories: true)
@@ -277,6 +277,7 @@ struct RegressionChecks {
         try Data("corrupt cache".utf8).write(to: cacheDirectory.appendingPathComponent(ProjectIconCache.key(for: cacheProject) + ".json"))
         try require(relaunchedCache.load(cacheProject) == nil, "Corrupt icon caches fall back to discovery")
         try FileManager.default.removeItem(at: cacheDirectory)
+        try await gitWorkflowChecks(in: root)
         let gitRoot = root.appendingPathComponent("GitFixture")
         try FileManager.default.createDirectory(at: gitRoot.appendingPathComponent("Nested"), withIntermediateDirectories: true)
         let gitRunner = CommandRunner()

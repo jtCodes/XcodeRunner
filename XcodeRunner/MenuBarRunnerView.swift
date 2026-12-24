@@ -82,6 +82,7 @@ struct MenuBarRunnerView: View {
                 }
                 if !store.queue.isEmpty { Text("\(store.queue.count) queued").font(.caption).foregroundStyle(.secondary) }
             }
+            CompanionSharingStatus(host: store.companion)
             Divider()
             HStack {
                 Text(store.loadingDevices ? "Refreshing devices…" : "Logs and settings in the main window")
@@ -97,5 +98,22 @@ struct MenuBarRunnerView: View {
     private func showWindow() {
         openWindow(id: "main")
         NSApplication.shared.activate(ignoringOtherApps: true)
+    }
+}
+
+private struct CompanionSharingStatus: View {
+    @ObservedObject var host: CompanionHost
+
+    var body: some View {
+        if host.sharing {
+            HStack {
+                Label("Sharing \(host.roots.count) \(host.roots.count == 1 ? "project" : "projects")",
+                      systemImage: "iphone.radiowaves.left.and.right")
+                    .foregroundStyle(host.ready ? Color.accentColor : Color.orange)
+                Spacer()
+                Button("Stop Sharing") { host.stop() }
+            }
+            .font(.callout)
+        }
     }
 }

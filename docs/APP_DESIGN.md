@@ -96,6 +96,32 @@ Each Git file row shows fixed-width green `+` and red `−` line totals before o
 
 Changed-file rows also show the working file’s last modification time in a fixed-width relative-time column. Hover for the exact date/time. Deleted or inaccessible files show a dash; Git commit/staging times are not substituted for edit times.
 
+## Commits, branches and sync
+
+Checkboxes update Git’s staging area. The top checkbox applies to files matching the filter. A minus indicates partial staging. Right-click a partially staged file to stage the remaining edits or unstage the file. A commit includes all staged files, even when filtered out. XcodeRunner blocks commits if another tool changes the index after the last scan or if staged paths fall outside the project. **History** shows the current branch’s commits and opens the patch for a selected commit.
+
+The branch menu lists local branches, remote branches available to check out, and a new branch action. Switching affects the entire repository. Bring local edits along if Git can keep them safely, or stash tracked and untracked files before switching. **Restore stash** reapplies the saved edits and staging state on the original branch, keeping the Git stash as a backup. Resolve conflicts or finish in-progress Git operations before switching.
+
+**Fetch** updates remote references on demand. Incoming and outgoing counts compare the current branch with its upstream. **Pull** requires a clean working tree and fast-forwards only. If histories diverge, reconcile them outside XcodeRunner. **Publish branch** sets an upstream on the first push. Pushes require confirmation and never force updates.
+
+## iOS companion
+
+The Mac and iOS targets compile the same request and response models from `CompanionShared`. The Mac owns the working tree and runs all Git operations. The toolbar’s iPhone toggle shares the current project. **File → iOS Companion** manages the same set of projects and pairing codes. The app-wide store owns the host, so switching projects and closing windows leave that set unchanged. Removing a project also unshares it. The menu bar panel shows the shared project count and can stop all sharing.
+
+The Mac advertises an opaque Bonjour service name that stays the same across sharing sessions until revoked. Each request uses a separate TLS connection with session resumption disabled.
+
+Pairing opens a separate invitation listener for up to five minutes. The QR and manual code contain the invitation name and key. The listener accepts only a pairing request and consumes the invitation before returning the trusted link over TLS. Both apps keep the link in local Keychain storage. Paired devices share the same trusted link and session permissions. iOS restores one Mac on launch and retries reads while the current screen is active.
+
+Turning off the last shared project, choosing **Stop Sharing** or quitting cancels listeners, pending invitations and connections. Sharing stays off on the next launch. Each new session checks its own project selection and write permission. An already-started Git operation can still finish on the Mac. **Forget All Devices** also deletes the Mac’s key, so starting again requires fresh pairing. **Forget Mac** deletes only the mobile copy.
+
+The Mac limits requests to the selected project IDs and repository roots. The phone can request a changed file by its repository-relative path or a patch from the most recent 60 commits. The Mac resolves these against its own file list and history. Write access defaults to off. When enabled, the Mac validates the reviewed revision and checks the current working tree again before passing an action to the same Git queue as the desktop UI. The mobile app never retries a write automatically.
+
+The Mac can change write permission during sharing. Status polls include the last known permission so the phone sees changes even when Git is unchanged. **Select All** and **Deselect All** apply one staging operation to the matching files in the reviewed revision. Selecting skips conflicts and preserves partially staged files. The commit sheet always shows the full project selection. Staging changes the Mac’s index immediately, even if the sheet is later dismissed.
+
+Opening a review screen, returning to the foreground or pulling to refresh requests a fresh Git scan on the Mac. The project list checks shared projects only. Other screens check the selected project. While visible, Projects, Changes, History and working file diffs check for updates every six seconds. Unchanged snapshots skip retransmitting file lists and patches. If a read fails, the screen marks the review unavailable and retries automatically. A historical commit patch stops polling once loaded.
+
+When pairing fails, check Local Network access on both devices and confirm that the Wi-Fi network allows devices to communicate. Manual code entry works without a camera.
+
 ## Branch display
 
 The bottom output bar shows the selected project's current Git branch immediately left of its collapse control, including while collapsed. It refreshes with Git status; detached HEAD shows a shortened revision. The branch has a fixed-width slot with the full name on hover. Narrow layouts use an output dropdown to keep the branch and collapse control visible.

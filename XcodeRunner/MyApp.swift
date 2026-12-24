@@ -4,6 +4,7 @@ import AppKit
 @main
 struct XcodeRunnerApp: App {
     @StateObject private var store = RunnerStore()
+    @Environment(\.openWindow) private var openWindow
     @AppStorage("XcodeRunner.outputVisible") private var outputVisible = true
     @NSApplicationDelegateAdaptor(RunnerAppDelegate.self) private var appDelegate
 
@@ -44,8 +45,13 @@ struct XcodeRunnerApp: App {
             }
             CommandGroup(replacing: .newItem) {
                 Button("Add Project…") { store.addProject() }.keyboardShortcut("o", modifiers: .command)
+                Button("iOS Companion…") { openWindow(id: "companion") }
             }
         }
+        Window("iOS Companion", id: "companion") {
+            CompanionWindow(store: store, host: store.companion)
+        }
+        .windowResizability(.contentSize)
         MenuBarExtra {
             MenuBarRunnerView(store: store)
                 .onAppear { appDelegate.store = store }

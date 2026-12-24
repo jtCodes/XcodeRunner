@@ -3,10 +3,14 @@ import CryptoKit
 
 enum GitChanges {
     struct Snapshot: Sendable {
+        let id = UUID()
         let changes: [FileChange]
         let repository: String
         let gitDirectory: String
         let branch: String
+        let localBranch: String?
+        let head: String?
+        let indexDigest: Data?
         let fingerprint: String?
     }
 
@@ -23,8 +27,9 @@ enum GitChanges {
         let output = try await runner.run("/usr/bin/git", base + ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."], mergeStandardError: false)
         var changes = try parse(output)
         let head = (try? await runner.run("/usr/bin/git", base + ["rev-parse", "--verify", "HEAD"], mergeStandardError: false)) ?? "unborn"
-        let symbolicBranch = (try? await runner.run("/usr/bin/git", base + ["symbolic-ref", "--quiet", "--short", "HEAD"], mergeStandardError: false))?
+        let symbolicBranch = (try? await runner.run("/usr/bin/git", base + ["symbolic-ref", "--quiet", "HEAD"], mergeStandardError: false))?
             .trimmingCharacters(in: .newlines)
+            .dropFirst("refs/heads/".count).description
         let branch = symbolicBranch.flatMap { $0.isEmpty ? nil : $0 }
             ?? (head == "unborn" ? "No branch" : "Detached " + head.trimmingCharacters(in: .newlines).prefix(8))
         if head != "unborn" {
@@ -59,10 +64,19 @@ enum GitChanges {
             return result
         }.value
         let finalChanges = changes
+        let digest = try indexDigest(directory: directory)
         let fingerprint = try await Task.detached(priority: .utility) {
-            try fingerprint(repository: repository, directory: directory, status: output, head: head, changes: finalChanges)
+            try fingerprint(repository: repository, indexDigest: digest, status: output, head: head, changes: finalChanges)
         }.value
-        return Snapshot(changes: changes, repository: repository, gitDirectory: directory, branch: branch, fingerprint: fingerprint)
+        return Snapshot(changes: changes, repository: repository, gitDirectory: directory, branch: branch,
+                        localBranch: symbolicBranch, head: head == "unborn" ? nil : head.trimmingCharacters(in: .newlines),
+                        indexDigest: digest, fingerprint: fingerprint)
+    }
+
+    static func indexDigest(directory: String) throws -> Data? {
+        let index = URL(fileURLWithPath: directory).appendingPathComponent("index")
+        guard FileManager.default.fileExists(atPath: index.path) else { return nil }
+        return Data(SHA256.hash(data: try Data(contentsOf: index, options: .mappedIfSafe)))
     }
 
     static func parse(_ output: String) throws -> [FileChange] {
@@ -97,11 +111,10 @@ enum GitChanges {
 
     // Keep Launch Again's last-built-source check separate from the visible Git
     // count. Only changed files are hashed; never walk ignored dependency trees.
-    private static func fingerprint(repository: String, directory: String, status: String, head: String, changes: [FileChange]) throws -> String? {
+    private static func fingerprint(repository: String, indexDigest: Data?, status: String, head: String, changes: [FileChange]) throws -> String? {
         var hasher = SHA256()
         hasher.update(data: Data((head + "\0" + status).utf8))
-        let index = URL(fileURLWithPath: directory).appendingPathComponent("index")
-        if let data = try? Data(contentsOf: index) { hasher.update(data: data) }
+        if let indexDigest { hasher.update(data: indexDigest) }
         for change in changes {
             try Task.checkCancellation()
             let file = URL(fileURLWithPath: repository).appendingPathComponent(change.path)
