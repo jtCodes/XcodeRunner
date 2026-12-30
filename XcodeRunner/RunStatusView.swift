@@ -4,7 +4,7 @@ extension RunStatus {
     var tint: Color {
         switch self {
         case .failed, .discoveryFailed: return .red
-        case .succeeded, .launched, .archived, .running: return .green
+        case .succeeded, .launched, .archived, .uploaded, .running: return .green
         case .exited, .disconnected: return .secondary
         case .locked, .unavailable, .stoppingApp: return .orange
         case .cancelled, .stopping, .queued, .needsScheme, .needsConfiguration, .needsDestination: return .secondary
@@ -15,7 +15,7 @@ extension RunStatus {
     var symbol: String {
         switch self {
         case .failed, .discoveryFailed: return "xmark.octagon.fill"
-        case .succeeded, .launched, .archived: return "checkmark.circle.fill"
+        case .succeeded, .launched, .archived, .uploaded: return "checkmark.circle.fill"
         case .running: return "play.circle.fill"
         case .exited: return "stop.circle.fill"
         case .disconnected: return "bolt.slash.fill"
@@ -25,6 +25,7 @@ extension RunStatus {
         case .installing: return "arrow.down.app.fill"
         case .booting, .findingDevices, .needsDestination, .unavailable: return "iphone"
         case .launching, .ready: return "play.fill"
+        case .preparingUpload, .analyzingUpload, .waitingForApple, .uploading, .finishingUpload: return "icloud.and.arrow.up.fill"
         case .preparingArchive, .archiving, .openingArchive: return "archivebox.fill"
         case .needsScheme, .needsConfiguration, .discovering: return "slider.horizontal.3"
         default: return "hammer.fill"
@@ -42,9 +43,9 @@ struct RunContentBackground: View {
     private var color: Color {
         switch status {
         case .preparing, .building, .locating, .booting, .installing, .launching,
-             .preparingArchive, .archiving, .openingArchive:
+             .preparingArchive, .archiving, .openingArchive, .preparingUpload, .analyzingUpload, .waitingForApple, .uploading, .finishingUpload:
             return Color(red: 0.02, green: 0.17, blue: 0.35)
-        case .running, .succeeded, .launched, .archived:
+        case .running, .succeeded, .launched, .archived, .uploaded:
             return Color(red: 0.00, green: 0.24, blue: 0.18)
         case .failed, .discoveryFailed:
             return Color(red: 0.36, green: 0.02, blue: 0.06)
@@ -109,6 +110,7 @@ struct RunStatusView: View {
 
     private var detail: String {
         switch status {
+        case .uploaded: return "Check TestFlight in App Store Connect for processing status."
         case .queued: return "Starts automatically when the runner is free."
         case .needsScheme: return "Choose a scheme from the toolbar menu beside the version."
         case .needsConfiguration: return "Choose a configuration from the toolbar menu beside the version."
@@ -128,7 +130,7 @@ struct RunStatusView: View {
                 let timestamp = end.formatted(date: .abbreviated, time: .shortened)
                 return progress.target + " · " + (status.showsAppState ? "Launched " : "") + timestamp
             }
-            return progress.activity
+            return progress.activityDescription()
         }
         if let lastSuccess {
             return "Last successful run " + lastSuccess.formatted(date: .abbreviated, time: .shortened)
@@ -227,12 +229,12 @@ struct RunStatusView: View {
 
     private var phaseTrack: some View {
         HStack(spacing: 6) {
-            ForEach(progress?.phases ?? RunPhase.allCases, id: \.self) { phase in
+            ForEach(progress?.phases ?? RunPhase.runSteps, id: \.self) { phase in
                 let done = status.isSuccess || phase.rawValue < (progress?.phase ?? .preparing).rawValue
                 let current = !done && phase == progress?.phase
                 let active = current && status != .failed && status != .cancelled && status != .locked && status != .stopping
                 let color: Color = done ? completedTint : status.tint
-                let label = progress?.archiving == true ? "Archive" : phase.label
+                let label = progress?.archiving == true && phase == .building ? "Archive" : phase.label
                 VStack(alignment: .leading, spacing: 6) {
                     phaseBar(color: color, filled: done || current, active: active)
                     HStack(spacing: 4) {
@@ -255,7 +257,7 @@ struct RunStatusView: View {
 
     private var completedTint: Color {
         switch status {
-        case .succeeded, .launched, .running, .archived: return .green
+        case .succeeded, .launched, .running, .archived, .uploaded: return .green
         case .failed, .cancelled, .stopping, .stoppingApp, .locked, .exited, .disconnected: return .secondary
         default: return .accentColor.opacity(0.55)
         }

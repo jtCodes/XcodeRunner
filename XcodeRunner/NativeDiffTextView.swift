@@ -13,7 +13,7 @@ struct NativeDiffTextView: NSViewRepresentable {
     func makeNSView(context: Context) -> NSScrollView {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true; scroll.hasHorizontalScroller = false
-        scroll.autohidesScrollers = true; scroll.borderType = .noBorder
+        scroll.autohidesScrollers = false; scroll.borderType = .noBorder
         scroll.backgroundColor = .textBackgroundColor
         let storage = NSTextStorage()
         let layout = DiffLayoutManager()

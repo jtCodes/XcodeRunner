@@ -26,7 +26,7 @@ struct NativeConsoleTextView: NSViewRepresentable {
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
         scroll.hasHorizontalScroller = false
-        scroll.autohidesScrollers = true
+        scroll.autohidesScrollers = false
         scroll.borderType = .noBorder
         scroll.drawsBackground = true
         scroll.backgroundColor = .textBackgroundColor

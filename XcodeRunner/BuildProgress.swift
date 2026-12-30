@@ -19,6 +19,12 @@ enum RunStatus: String, Sendable {
     case launching = "Launching"
     case preparingArchive = "Preparing archive"
     case archiving = "Archiving"
+    case preparingUpload = "Preparing upload"
+    case analyzingUpload = "Analyzing package"
+    case waitingForApple = "Waiting for Apple"
+    case uploading = "Uploading to TestFlight"
+    case finishingUpload = "Confirming upload"
+    case uploaded = "Uploaded to App Store Connect"
     case openingArchive = "Opening archive"
     case stopping = "Stopping…"
     case succeeded = "Run succeeded"
@@ -41,7 +47,7 @@ enum RunStatus: String, Sendable {
 
     var showsAppState: Bool { self == .running || self == .stoppingApp || self == .exited || self == .disconnected }
     var didLaunch: Bool { self == .succeeded || self == .launched || showsAppState }
-    var isSuccess: Bool { didLaunch || self == .archived }
+    var isSuccess: Bool { didLaunch || self == .archived || self == .uploaded }
 
     // A previous console can stay alive while another build or archive is in progress.
     func displaying(_ state: AppExecutionState) -> RunStatus {
@@ -56,14 +62,16 @@ enum RunStatus: String, Sendable {
     }
 }
 
-enum RunPhase: Int, CaseIterable, Sendable {
-    case preparing, building, installing, launching
+enum RunPhase: Int, Sendable {
+    case preparing, building, installing, launching, uploading
+    static let runSteps: [Self] = [.preparing, .building, .installing, .launching]
     var label: String {
         switch self {
         case .preparing: return "Prepare"
         case .building: return "Build"
         case .installing: return "Install"
         case .launching: return "Launch"
+        case .uploading: return "Upload"
         }
     }
 }
@@ -76,13 +84,17 @@ struct BuildProgress: Sendable {
     var errors = 0
     var launchOnly = false
     var archiving = false
+    var testFlight = false
+    var uploadStepStarted: Date?
     var lastOutput = Date()
     var startedAt = Date()
     var finishedAt: Date?
     var target = ""
+    var reportTarget = ""
 
     var phases: [RunPhase] {
-        archiving ? [.building] : launchOnly ? [.launching] : RunPhase.allCases
+        if testFlight { return [.building, .uploading] }
+        return archiving ? [.building] : launchOnly ? [.launching] : RunPhase.runSteps
     }
 
     func elapsed(at date: Date) -> String {
@@ -94,13 +106,22 @@ struct BuildProgress: Sendable {
         return String(format: "%d:%02d", seconds / 60, seconds % 60)
     }
 
+    func activityDescription(at date: Date = Date()) -> String {
+        guard phase == .uploading, let start = uploadStepStarted else { return activity }
+        let quiet = date.timeIntervalSince(lastOutput)
+        let duration = Self.duration(date.timeIntervalSince(start))
+        if quiet >= 45 { return "No update for \(Self.duration(quiet)) · \(activity)" }
+        return "\(activity) · \(duration)"
+    }
+
     var failureTitle: String {
-        if archiving { return "Archive failed" }
+        if archiving && phase != .uploading { return "Archive failed" }
         switch phase {
         case .preparing: return "Preparation failed"
         case .building: return "Build failed"
         case .installing: return "Install failed"
         case .launching: return "Launch failed"
+        case .uploading: return "TestFlight upload failed"
         }
     }
 }

@@ -1,9 +1,14 @@
 import SwiftUI
 import AppKit
 
+#if !os(macOS)
+#error("XcodeRunner requires a native macOS destination.")
+#endif
+
 @main
 struct XcodeRunnerApp: App {
     @StateObject private var store = RunnerStore()
+    @Environment(\.openWindow) private var openWindow
     @AppStorage("XcodeRunner.outputVisible") private var outputVisible = true
     @NSApplicationDelegateAdaptor(RunnerAppDelegate.self) private var appDelegate
 
@@ -34,6 +39,8 @@ struct XcodeRunnerApp: App {
                 }
                 .keyboardShortcut("b", modifiers: [.command, .shift])
                 .disabled(store.selected.map { !store.canArchive($0) } ?? true)
+                Button("Upload to TestFlight…") { store.pendingUpload = store.selected }
+                    .disabled(store.selected.map { !store.canArchive($0) } ?? true)
                 Button("Open Last Archive in Xcode") {
                     if let project = store.selected { store.openLastArchive(project) }
                 }.disabled(store.selected?.lastArchivePath == nil)
@@ -44,8 +51,13 @@ struct XcodeRunnerApp: App {
             }
             CommandGroup(replacing: .newItem) {
                 Button("Add Project…") { store.addProject() }.keyboardShortcut("o", modifiers: .command)
+                Button("iOS Companion…") { openWindow(id: "companion") }
             }
         }
+        Window("iOS Companion", id: "companion") {
+            CompanionWindow(store: store, host: store.companion)
+        }
+        .windowResizability(.contentSize)
         MenuBarExtra {
             MenuBarRunnerView(store: store)
                 .onAppear { appDelegate.store = store }

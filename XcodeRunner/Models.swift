@@ -12,6 +12,7 @@ struct TrackedProject: Identifiable, Codable, Sendable {
     var lastSuccess: Date?
     var baseline: [String: String]?
     var lastArchivePath: String?
+    var testFlight: TestFlightSettings?
     var lastBundleID: String?
     var lastDestinationID: String?
     var lastRunSettings: String?

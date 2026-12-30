@@ -11,13 +11,13 @@ struct GitReviewView: View {
     @State private var error: String?
     @State private var loading = false
     @State private var refresh = UUID()
-    private var current: FileChange { store.changes[project.id]?.first { $0.path == change.path } ?? change }
+    private var current: FileChange { store.gitSnapshots[project.id]?.changes.first { $0.path == change.path } ?? change }
 
     var body: some View {
         VStack(spacing: 0) {
             VStack(spacing: 10) {
                 HStack(spacing: 10) {
-                    Text(current.displayPath).font(.system(.callout, design: .monospaced)).lineLimit(2).truncationMode(.middle)
+                    Text(current.displayPath).font(.system(.callout, design: .monospaced)).lineLimit(1).truncationMode(.middle)
                         .help(current.displayPath)
                     Spacer(minLength: 0)
                     Button {
@@ -52,7 +52,6 @@ struct GitReviewView: View {
                 Text("−\(document?.deletions ?? 0)").foregroundStyle(.red)
             }.font(.caption.monospacedDigit()).padding(.horizontal, 12).frame(height: 30)
         }
-        .background(Color(nsColor: .textBackgroundColor))
         .task(id: "\(change.path)|\(scope.rawValue)|\(store.gitRevisions[project.id]?.uuidString ?? "")|\(refresh)") {
             loading = true; error = nil
             defer { loading = false }
