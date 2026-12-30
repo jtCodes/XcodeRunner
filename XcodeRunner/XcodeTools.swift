@@ -126,8 +126,9 @@ enum XcodeTools {
         let details = (object["workspace"] ?? object["project"]) as? [String: Any] ?? [:]
         let schemes = Array(Set((details["schemes"] as? [String] ?? []).filter { !$0.isEmpty }))
         guard !schemes.isEmpty else { throw RunnerError.message("No schemes found. Share an app scheme in Xcode, then refresh schemes.") }
-        let recommendation = SchemeRecommendation.choose(schemes: schemes, project: project)
-        let ordered = schemes.sorted {
+        let options = SchemeRecommendation.mobileOptions(schemes: schemes, project: project)
+        let recommendation = options.recommended
+        let ordered = options.schemes.sorted {
             if ($0 == recommendation) != ($1 == recommendation) { return $0 == recommendation }
             return $0.localizedStandardCompare($1) == .orderedAscending
         }

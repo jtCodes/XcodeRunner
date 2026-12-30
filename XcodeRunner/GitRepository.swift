@@ -10,6 +10,19 @@ extension FileChange {
     }
 }
 
+extension GitChanges.Snapshot {
+    var discardablePaths: Set<String> {
+        guard fingerprint != nil, !changes.contains(where: \.conflicted) else { return [] }
+        let counts = changes.reduce(into: [String: Int]()) { $0[$1.path, default: 0] += 1 }
+        return Set(changes.compactMap { file in
+            // A staged deletion may share a path with an untracked replacement.
+            guard counts[file.path] == 1, !file.path.hasSuffix("/"),
+                  file.gitStatus == "??" || "MTD".contains(file.gitStatus?.last ?? " ") else { return nil }
+            return file.path
+        })
+    }
+}
+
 struct GitTracking: Equatable, Sendable {
     let remote: String
     let branch: String
@@ -38,6 +51,7 @@ struct GitCommit: Identifiable, Sendable {
 
 enum GitAction: Sendable {
     case stage([FileChange]), unstage([FileChange]), commit(String, String)
+    case discard([FileChange])
     case create(String), switchTo(String, BranchChanges = .requireClean), track(GitTracking, BranchChanges = .requireClean)
     case restore(String)
     case fetch(String), pull(GitTracking), push(GitTracking, publish: Bool)
@@ -46,6 +60,7 @@ enum GitAction: Sendable {
         switch self {
         case .stage: return "Staging"
         case .unstage: return "Unstaging"
+        case .discard: return "Discarding changes"
         case .commit: return "Committing"
         case .create: return "Creating branch"
         case .switchTo, .track: return "Switching branches"
@@ -61,6 +76,7 @@ enum GitAction: Sendable {
 struct GitRepository: Sendable {
     let snapshot: GitChanges.Snapshot
     private let runner = CommandRunner()
+    var trash: @Sendable (URL) throws -> Void = { try FileManager.default.trashItem(at: $0, resultingItemURL: nil) }
 
     @discardableResult
     private func git(_ args: [String], limit: Int = 16_000_000) async throws -> String {
@@ -154,6 +170,8 @@ struct GitRepository: Sendable {
                 guard !paths.isEmpty else { throw stale }
                 try await git(["--literal-pathspecs", "reset", "-q", "--"] + paths)
             }
+        case .discard(let files):
+            try await discard(files)
         case .commit(let summary, let body):
             try requireNormalState()
             let title = summary.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -201,6 +219,39 @@ struct GitRepository: Sendable {
             try await git(["push", "--no-follow-tags", "--recurse-submodules=no"] + (publish ? ["--set-upstream"] : []) +
                           ["--", target.remote, "refs/heads/" + branch + ":refs/heads/" + target.branch])
         }
+    }
+
+    private func discard(_ files: [FileChange]) async throws {
+        try requireNormalState()
+        let allowed = snapshot.discardablePaths
+        guard !files.isEmpty, Set(files.map(\.path)).count == files.count,
+              files.allSatisfy({ allowed.contains($0.path) && snapshot.changes.contains($0) }) else { throw stale }
+
+        let tracked = files.filter { $0.gitStatus != "??" }.map(\.path)
+        let current = try await GitChanges.read(root: snapshot.root)
+        guard current.repository == snapshot.repository, current.gitDirectory == snapshot.gitDirectory,
+              current.head == snapshot.head, current.localBranch == snapshot.localBranch,
+              current.fingerprint == snapshot.fingerprint, current.changes == snapshot.changes else { throw stale }
+        try validateIndex()
+        try requireNormalState()
+
+        // Only move reviewed, individual untracked files. Never recurse or fall back to permanent deletion.
+        let base = URL(fileURLWithPath: snapshot.repository).resolvingSymlinksInPath()
+        let root = URL(fileURLWithPath: snapshot.root).resolvingSymlinksInPath().path + "/"
+        let untracked = try files.filter { $0.gitStatus == "??" }.map { file in
+            let url = base.appendingPathComponent(file.path)
+            let parent = url.deletingLastPathComponent()
+            var info = stat()
+            guard url.path.hasPrefix(root), parent.resolvingSymlinksInPath().path == parent.path,
+                  !file.path.split(separator: "/").contains(".."), lstat(url.path, &info) == 0,
+                  (info.st_mode & S_IFMT) == S_IFREG || (info.st_mode & S_IFMT) == S_IFLNK else { throw stale }
+            return url
+        }
+        if !tracked.isEmpty {
+            // Git defaults to the index, preserving staged edits, including staged renames.
+            try await git(["--literal-pathspecs", "restore", "--worktree", "--no-recurse-submodules", "--"] + tracked)
+        }
+        for url in untracked { try trash(url) }
     }
 
     private func switchBranch(_ arguments: [String], policy: BranchChanges) async throws {

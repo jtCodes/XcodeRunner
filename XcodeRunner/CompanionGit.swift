@@ -29,10 +29,12 @@ struct CompanionGit {
     }
 
     func status(_ project: TrackedProject) -> CompanionReply.Status {
+        let discardable = allowsWrites ? snapshot.discardablePaths : []
         let files = snapshot.changes.map {
             CompanionReply.File(path: $0.path, displayPath: $0.displayPath, kind: $0.kind, staged: $0.staged,
                                 unstaged: $0.unstaged, conflict: $0.conflicted,
-                                additions: $0.lineStats?.additions, deletions: $0.lineStats?.deletions)
+                                additions: $0.lineStats?.additions, deletions: $0.lineStats?.deletions,
+                                discardable: discardable.contains($0.path))
         }
         return .init(project: Self.project(project, snapshot), revision: revision, writable: allowsWrites,
                      detached: snapshot.localBranch == nil, files: files, branches: branches.local, remote: remote,
@@ -48,6 +50,14 @@ struct CompanionGit {
               current.fingerprint == snapshot.fingerprint, current.changes == snapshot.changes else { throw Failure.stale }
 
         switch request.action {
+        case .discard(let indices):
+            let allowed = current.discardablePaths
+            guard !indices.isEmpty, Set(indices).count == indices.count else { throw Failure.stale }
+            return .discard(try indices.map { index in
+                guard current.changes.indices.contains(index), allowed.contains(current.changes[index].path)
+                else { throw Failure.stale }
+                return current.changes[index]
+            })
         case .setStaged(let stage, let indices):
             guard !indices.isEmpty, Set(indices).count == indices.count else { throw Failure.stale }
             let files = try indices.map { index -> FileChange in

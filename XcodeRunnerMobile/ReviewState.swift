@@ -1,6 +1,45 @@
 import Foundation
 import Observation
 
+/// Freeze the reviewed revision and full-list indices while the confirmation is open.
+struct DiscardReview {
+    let status: CompanionReply.Status
+    let indices: [Int]
+    let tracked: [Int]
+
+    init?(_ status: CompanionReply.Status, visible: [Int]) {
+        let eligible = visible.filter { status.files[$0].discardable == true && status.files[$0].unstaged }
+        guard status.writable, !eligible.isEmpty else { return nil }
+        self.status = status
+        indices = eligible
+        tracked = eligible.filter { status.files[$0].kind != "Untracked" }
+    }
+
+    var restoring: Bool { indices.allSatisfy { status.files[$0].kind == "Deleted" } }
+    var title: String {
+        let subject = indices.count == 1 ? "“\(status.files[indices[0]].path)”" : "\(indices.count) files"
+        if restoring { return "Restore \(subject)?" }
+        if tracked.isEmpty { return "Move \(subject) to Trash?" }
+        return "Discard changes in \(subject)?"
+    }
+    var message: String {
+        let untracked = indices.count - tracked.count
+        var lines = ["\(status.project.name) · \(status.project.branch)"]
+        if restoring { lines.append("Restore deleted files from the Git index on your Mac.") }
+        else if !tracked.isEmpty { lines.append("Unstaged edits will be lost on your Mac. Staged changes will be kept.") }
+        if untracked > 0 {
+            lines.append(untracked == 1 ? "1 untracked file will move to your Mac’s Trash."
+                         : "\(untracked) untracked files will move to your Mac’s Trash.")
+        }
+        return lines.joined(separator: "\n\n")
+    }
+    var actionTitle: String {
+        if restoring { return indices.count == 1 ? "Restore File" : "Restore Files" }
+        if tracked.isEmpty { return "Move to Trash" }
+        return indices.count == 1 ? "Discard Changes" : "Discard All \(indices.count) Files"
+    }
+}
+
 /// Only read requests enter the foreground refresh loop. Writes are always explicit.
 enum ReviewTarget: Equatable {
     case projects

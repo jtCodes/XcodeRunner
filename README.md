@@ -20,7 +20,7 @@ Xcode still handles project setup, signing configuration, debugger sessions, and
 - **Validate on your terms:** choose a device and press **⌘R** to build, install, and launch. File changes never trigger builds automatically.
 - **Check the results:** follow build progress and live app logs, with clickable warnings and errors.
 - **Manage multiple projects:** import a folder, queue runs, and use menu-bar controls for quick access.
-- **Prepare a release:** update version/build numbers, archive, and continue in Xcode Organizer.
+- **Prepare a release:** update version/build numbers, upload to TestFlight, or open an archive in Xcode Organizer.
 
 ## Resource use
 
@@ -59,16 +59,41 @@ Choose a branch from the branch menu. If you have local edits, you can bring com
 
 **Fetch** checks the remote for updates. **Pull** fast-forwards a clean working tree. **Push** asks you to confirm the destination. Remote operations use your existing Git credentials.
 
+## Upload to TestFlight
+
+On your Mac, select a project and choose **Upload to TestFlight…** from the scheme menu or **Run** menu. Review the app ID, team, configuration and version. The default is Release and the account configured in Xcode. You can choose an App Store Connect team API key instead. **Save Settings** remembers the configuration and signing choice for this project without starting an upload. The private key stays in its original file on your Mac.
+
+Click the version next to the pencil to open **Version & Build** for the upload configuration. Saving updates the project's files immediately and refreshes the preview. Cancelling the upload later leaves those edits in place.
+
+**Archive & Upload** builds the current working files, checks the signed archive and uploads to App Store Connect using Xcode’s automatic build numbering. The uploaded number can differ from the local build. You can leave Xcode closed. The Mac needs Xcode installed, an app record in App Store Connect, and permission to sign and upload for that team.
+
+To use the iPhone remote, share the project and enable **Allow TestFlight Uploads** in the Mac’s iPhone menu. This permission applies to paired devices for that project during the sharing session and requires **Allow Device Runs**. On the phone, tap the device icon, choose **Upload to TestFlight…** and confirm the preview. The Mac continues if you leave the companion.
+
+The project screen shows packaging, analysis and transfer as Xcode reports them. **Waiting for Apple** means Xcode is awaiting a response to its package analysis. **Uploaded to App Store Connect** confirms the upload. Check [App Store Connect](https://appstoreconnect.apple.com/apps) for processing and tester availability. On failure, open the status row for the error report.
+
+After an interruption, check App Store Connect before retrying. On the Mac, choose **Use saved archive** in the upload form to skip rebuilding when the last archive matches the scheme, bundle ID, team, version and build. This sends the archived build and excludes later edits. You can also use **Open Last Archive** to continue in Xcode Organizer.
+
 ## iPhone and iPad companion
 
 The **XcodeRunnerMobile** scheme in the same project runs on iOS and iPadOS 17 or later. Build both apps from the same checkout. Keep your Mac awake with XcodeRunner running and connect both devices to the same local network.
 
 1. On the Mac, click the **iPhone icon** beside the project name in the toolbar to share that project. The pairing window opens the first time. Use **File → iOS Companion** to manage multiple projects.
 2. On your phone or iPad, scan the QR code once or paste the manual code. Allow local network access when prompted. Each code expires after five minutes or one use. Choose **Pair Another Device** on the Mac to generate a new one.
-3. Open a project to review uncommitted files, staged and unstaged diffs, or recent history. Sharing starts in review-only mode by default. Use the arrow beside the iPhone icon to enable **Allow Git changes** for all shared projects.
+3. Open a project to review uncommitted files, staged and unstaged diffs, or recent history. Git write access is off by default. Use the arrow beside the iPhone icon to enable **Allow Git changes** for all shared projects.
 4. To commit, tap the circles beside files or **Select All**. A filter limits selection to matching files. Tap **Commit** to review all staged files, including any hidden by the filter, and enter a summary. The commit stays on the Mac until you push from **Sync**.
+5. To discard unstaged edits, swipe left or long-press a file in **Changes**. Use the undo arrow beside **Select All** to discard across the filtered list. Review the confirmation before continuing. Staged changes stay intact. Untracked files go to your Mac’s Trash. To discard a staged edit, unstage it first.
 
 With Git changes enabled, you can also switch local branches, fetch, fast-forward pull, and push. Git runs on the Mac using its existing credentials.
+
+### Run on an iPhone or iPad
+
+Each time you share a project, paired companions can run it on physical iPhones and iPads available to your Mac. To turn this off for a project, open the arrow beside the iPhone icon and uncheck **Allow Device Runs**. Git write access is separate.
+
+In the companion, tap **▶︎** in the project toolbar to build, install and launch immediately using the Mac’s scheme, configuration and current physical destination. Tap the device icon to choose a different destination or check progress. If there’s no eligible destination, **▶︎** opens the picker. Running on a chosen device updates the project’s Mac destination. Use **■** to remove a queued run, cancel a build or stop the running app. **Launch Again** appears when the Mac can reuse the installed build.
+
+The project screen shows the current build step and the first error. Tap the status row for more details. **Copy for AI** copies the failing step, project, scheme, configuration, issue counts and up to 20 errors with file locations when available. Use the copy button beside an individual error to copy just that diagnostic. Review the text before sharing it. Copying puts it on your clipboard without contacting an AI service.
+
+### Sharing and privacy
 
 The companion remembers your Mac in Keychain and reconnects when you open the app. Each time you return, it asks the Mac to rescan the checkout for the current screen, including an open file diff. If the Mac is offline, the companion shows a warning and retries automatically.
 

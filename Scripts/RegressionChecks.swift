@@ -99,6 +99,87 @@ struct RegressionChecks {
         try require(!blocked.editable, "Unsupported target expressions cannot fall through to shared project values")
     }
 
+    private static func deliveryChecks(in directory: URL) async throws {
+        let folder = directory.appendingPathComponent("App (iOS).xcdistributionlogs")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let log = folder.appendingPathComponent("ContentDelivery.log")
+        try Data("Show Progress: Sending analysis to App Store Connect…\n".utf8).write(to: log)
+        let monitor = TestFlightProgress(temporary: directory)
+        let now = Date()
+        let prefix = await monitor.consume("IDEDistribution: Created bundle at path \"", now: now)
+        let start = await monitor.consume("\(folder.path)\".\n", now: now)
+        try require(prefix == nil && start?.status == .analyzingUpload, "Follow only this export’s announced log")
+        let writer = try FileHandle(forWritingTo: log)
+        defer { try? writer.close() }
+        _ = try writer.seekToEnd()
+        try writer.write(contentsOf: Data(#"{"assetType":"ASSET_DESCRIPTION","state":"UPLOAD_COMPLETE"}"#.utf8))
+        try writer.write(contentsOf: Data("\nShow Progress: Waiting for App Store Connect ana".utf8))
+        let incomplete = await monitor.consume("", now: now.addingTimeInterval(1))
+        try require(incomplete == nil, "Metadata completion is not a binary upload")
+        try writer.write(contentsOf: Data("lysis response…\n".utf8))
+        let wait = await monitor.consume("", now: now.addingTimeInterval(2))
+        try require(wait?.status == .waitingForApple, "Show the Apple analysis wait even when stdout is quiet")
+        try writer.write(contentsOf: Data("Show Progress: Uploading ‘private.ipa’…\n".utf8))
+        let transfer = await monitor.consume("", now: now.addingTimeInterval(3))
+        try require(transfer?.status == .uploading && transfer?.detail.contains("private") == false, "Expose only the transfer stage")
+        let idle = await monitor.consume("", now: now.addingTimeInterval(4))
+        try require(idle == nil, "Old log records do not keep an idle upload looking live")
+        let progress = BuildProgress(phase: .uploading, activity: "Apple analysis", archiving: true, testFlight: true,
+                                     uploadStepStarted: now, lastOutput: now)
+        try require(progress.activityDescription(at: now.addingTimeInterval(60)).contains("No update for 1:00"),
+                    "Show time since last update")
+        print("PASS: TestFlight delivery stages, fragmented log records, metadata and quiet periods")
+    }
+
+    private static func testFlightChecks(project: TrackedProject, archive: ArchivePlan, directory: URL, info: URL) throws {
+        let preview = CompanionReply.Upload(id: UUID(), scheme: project.scheme, configuration: "Release",
+                                           bundleID: "com.example.app", version: "2.26.1", build: "1")
+        let plan = TestFlightPlan(projectID: project.id, settings: TestFlightSettings(), team: "TEAM", preview: preview)
+        let arguments = plan.archiveArguments(archive)
+        try require(arguments.contains("Release") && arguments.contains("-allowProvisioningUpdates") &&
+                    arguments.contains("generic/platform=iOS") && !arguments.contains("Debug") &&
+                    arguments.last == "archive" && !arguments.contains("-authenticationKeyPath"),
+                    "Use Release and the Mac account independent of the run destination")
+        let export = try plan.uploadArguments(archive, directory: directory)
+        let data = try Data(contentsOf: directory.appendingPathComponent("ExportOptions.plist"))
+        let options = try PropertyListSerialization.propertyList(from: data, format: nil) as! [String: Any]
+        try require(export.first == "-exportArchive" && export.contains(archive.path.path) &&
+                    options["destination"] as? String == "upload" && options["method"] as? String == "app-store-connect" &&
+                    options["teamID"] as? String == "TEAM" && options["signingStyle"] as? String == "automatic" &&
+                    options["manageAppVersionAndBuildNumber"] as? Bool == true, "Prepare managed TestFlight upload options")
+        let key = directory.appendingPathComponent("Fake Key.p8")
+        try Data().write(to: key)
+        let settings = TestFlightSettings(keyPath: key.path, keyID: "0123456789", issuerID: UUID().uuidString)
+        let keyed = TestFlightPlan(projectID: project.id, settings: settings, team: "TEAM", preview: preview)
+        let keyedExport = try keyed.uploadArguments(archive, directory: directory)
+        let wire = String(decoding: try JSONEncoder().encode(keyed.preview), as: UTF8.self)
+        try require(settings.valid && keyed.archiveArguments(archive).contains(key.path) && keyedExport.contains(key.path)
+                    && !wire.contains("Fake Key") && !wire.contains(settings.keyID) && !wire.contains(settings.issuerID),
+                    "API key options stay on the Mac during both steps")
+        let properties = ["ApplicationPath": "Applications/Test App.app", "Team": "TEAM"]
+        try PropertyListSerialization.data(fromPropertyList: ["ApplicationProperties": properties], format: .xml, options: 0)
+            .write(to: archive.path.appendingPathComponent("Info.plist"))
+        do {
+            try plan.validate(archive)
+            throw RunnerError.message("Unexpected upload of wrong app")
+        } catch where error.localizedDescription.contains("bundle ID") {}
+        let product = ["CFBundleShortVersionString": "2.26.1", "CFBundleVersion": "1", "CFBundleIdentifier": preview.bundleID]
+        try PropertyListSerialization.data(fromPropertyList: product, format: .xml, options: 0).write(to: info)
+        try plan.validate(archive)
+        var retry = project
+        retry.lastArchivePath = archive.path.path
+        try require(plan.matchingArchive(for: retry) == nil, "Reject saved archives with unknown schemes")
+        try PropertyListSerialization.data(fromPropertyList: ["ApplicationProperties": properties, "SchemeName": project.scheme],
+                                           format: .xml, options: 0).write(to: archive.path.appendingPathComponent("Info.plist"))
+        try require(plan.matchingArchive(for: retry)?.path == archive.path.path, "Offer a matching archive without rebuilding")
+        var progress = BuildProgress(phase: .building, archiving: true, testFlight: true)
+        try require(progress.phases == [.building, .uploading] && progress.failureTitle == "Archive failed", "Archive stage")
+        progress.phase = .uploading
+        try require(progress.failureTitle == "TestFlight upload failed" && RunStatus.uploaded.isSuccess &&
+                    !RunStatus.uploaded.didLaunch && !RunStatus.uploading.isSuccess, "Keep upload and launch statuses distinct")
+        print("PASS: TestFlight arguments, archive identity, signing settings, build numbering and progress")
+    }
+
     static func main() async throws {
         try await archiveHandoffChecks()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("XcodeRunner-check-" + UUID().uuidString)
@@ -219,6 +300,8 @@ struct RegressionChecks {
         do { try archivePlan.validate(expectedVersion: "2.26.1", expectedBuild: "2") }
         catch { rejectedStaleBuild = true }
         try require(rejectedStaleBuild, "Archive build number is verified too")
+        try await deliveryChecks(in: archiveRoot)
+        try testFlightChecks(project: archiveProject, archive: archivePlan, directory: archiveRoot, info: archivedAppInfo)
         try FileManager.default.removeItem(at: archiveRoot)
         let iconRoot = root.appendingPathComponent("IconFixtures")
         let iconSet = iconRoot.appendingPathComponent("Assets.xcassets/Target Icon.appiconset")
@@ -455,6 +538,12 @@ struct RegressionChecks {
         try Data(#"{objects={APP={isa=PBXNativeTarget;name="Demo";productType="com.apple.product-type.application";};LIB={isa=PBXNativeTarget;name="ActiveLabel";productType="com.apple.product-type.framework";};};}"#.utf8)
             .write(to: projectBundle.appendingPathComponent("project.pbxproj"))
         let demoProject = TrackedProject(containerPath: workspace.path, rootPath: workspace.deletingLastPathComponent().path)
+        let runnerRoot = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let runnerProject = TrackedProject(containerPath: runnerRoot.appendingPathComponent("XcodeRunner.xcodeproj").path,
+                                           rootPath: runnerRoot.path)
+        let mobile = SchemeRecommendation.mobileOptions(schemes: ["XcodeRunner", "XcodeRunnerMobile"], project: runnerProject)
+        try require(mobile.schemes == ["XcodeRunnerMobile"] && mobile.recommended == "XcodeRunnerMobile",
+                    "Desktop scheme must not be offered or recommended for iOS runs")
         let suggestion = SchemeRecommendation.choose(schemes: ["ActiveLabel", "Demo", "Pods-Demo"], project: demoProject)
         try require(suggestion == "Demo", "App target wins over alphabetically earlier dependency schemes")
         let sharedSchemes = workspace.appendingPathComponent("xcshareddata/xcschemes")
@@ -480,7 +569,7 @@ struct RegressionChecks {
         let relaunch = BuildProgress(phase: .launching, launchOnly: true)
         try require(relaunch.phases == [.launching] && relaunch.failureTitle == "Launch failed", "Relaunch only shows launch")
         let install = BuildProgress(phase: .installing)
-        try require(install.phases == RunPhase.allCases && install.failureTitle == "Install failed", "Run failure identifies the phase")
+        try require(install.phases == [.preparing, .building, .installing, .launching] && install.failureTitle == "Install failed", "Run failure identifies the phase")
         try require(!RunStatus.queued.showsProgress && !RunStatus.ready.showsProgress && RunStatus.cancelled.showsProgress
             && !RunStatus.cancelled.isSuccess, "Queue and readiness hide old progress, cancellation keeps the interrupted step")
 
@@ -664,7 +753,7 @@ struct RegressionChecks {
         try require(console.appState == .running, "Confirmed live console shows a running indicator")
         try require(RunStatus.succeeded.displaying(console.appState) == .running
             && RunStatus.launched.displaying(console.appState) == .running, "Run and Launch Again follow the live process")
-        for status in [RunStatus.queued, .building, .archiving, .archived, .failed, .cancelled] {
+        for status in [RunStatus.queued, .building, .archiving, .archived, .uploading, .uploaded, .failed, .cancelled] {
             try require(status.displaying(console.appState) == status, "An earlier app cannot mask a new operation or its result")
         }
         try require(console.isRunning && console.launched, "Launch completes while the console remains live for queued runs")

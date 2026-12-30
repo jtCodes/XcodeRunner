@@ -13,6 +13,9 @@ struct RepositoryView: View {
     @State private var error: String?
     @State private var busy = false
     @State private var showingCommit = false
+    @State private var discardReview: DiscardReview?
+    @State private var showingRun = false
+    @State private var run: CompanionReply.Run?
     @State private var showingPermissions = false
     @State private var summary = ""
     @State private var details = ""
@@ -21,6 +24,9 @@ struct RepositoryView: View {
 
     var body: some View {
         VStack(spacing: 0) {
+            if let run, run.build != nil || run.busy {
+                BuildStatusRow(run: run) { showingRun = true }
+            }
             if let status {
                 controls(status)
                 Picker("Review", selection: $history) {
@@ -37,9 +43,11 @@ struct RepositoryView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .modifier(ReviewUpdates(state: review, link: link, target: target,
-                                paused: busy || showingCommit || pushing || destination != nil))
+                                paused: busy || showingCommit || showingRun || pushing || destination != nil || discardReview != nil))
         .navigationTitle(project.name).navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            DeviceRunView(link: link, project: project, showingPanel: $showingRun, run: $run)
+                .disabled(busy)
             if busy { ProgressView() }
             else {
                 Button("Refresh", systemImage: "arrow.clockwise") {
@@ -51,6 +59,7 @@ struct RepositoryView: View {
             // Don't carry confirmations for an old checkout across a background visit.
             if phase == .background && !busy {
                 showingCommit = false
+                discardReview = nil
                 destination = nil
                 pushing = false
             }
@@ -58,6 +67,19 @@ struct RepositoryView: View {
         .sheet(isPresented: $showingCommit) {
             if let status { composer(status) }
         }
+        .alert(discardReview?.title ?? "", isPresented: Binding(
+            get: { discardReview != nil }, set: { if !$0 { discardReview = nil } }
+        ), presenting: discardReview) { selection in
+            Button("Cancel", role: .cancel) {}
+            if !selection.tracked.isEmpty, selection.tracked.count < selection.indices.count {
+                Button("Discard Tracked Only (\(selection.tracked.count))", role: .destructive) {
+                    perform(.discard(indices: selection.tracked), selection.status)
+                }
+            }
+            Button(selection.actionTitle, role: selection.restoring ? nil : .destructive) {
+                perform(.discard(indices: selection.indices), selection.status)
+            }
+        } message: { selection in Text(selection.message) }
         .alert("Allow Git changes on your Mac", isPresented: $showingPermissions) {
             Button("OK") {}
         } message: {
@@ -105,7 +127,7 @@ struct RepositoryView: View {
             }.disabled(!status.writable || busy)
             Spacer(minLength: 0)
             if !status.writable {
-                Label("Review only", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
+                Label("Git read-only", systemImage: "lock").font(.caption).foregroundStyle(.secondary)
             } else if let remote = status.remote {
                 Menu {
                     Button("Fetch \(remote)", systemImage: "arrow.clockwise") { perform(.fetch(remote), status) }
@@ -130,7 +152,7 @@ struct RepositoryView: View {
     private func changes(_ status: Status) -> some View {
         let staged = status.files.filter(\.staged).count
         let visible = status.visibleIndices(matching: filter)
-        let files = visible.map { status.files[$0] }
+        let files = visible.map { (index: $0, file: status.files[$0]) }
         return List {
             if !status.files.isEmpty {
                 HStack {
@@ -150,7 +172,8 @@ struct RepositoryView: View {
             if status.ahead > 0 && status.behind > 0 {
                 Text("The branches have diverged. Merge or rebase on the Mac.").foregroundStyle(.orange)
             }
-            ForEach(files) { file in
+            ForEach(files, id: \.file.id) { row in
+                let file = row.file
                 HStack(spacing: 8) {
                     if status.writable {
                         stageButton(file, status)
@@ -173,8 +196,12 @@ struct RepositoryView: View {
                         }.lineLimit(1).truncationMode(.middle).padding(.vertical, 4)
                     }
                 }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    discardButton(status, indices: [row.index])
+                }
+                .contextMenu { discardButton(status, indices: [row.index]) }
             }
-            if files.isEmpty && !status.files.isEmpty { Text("No matching files").foregroundStyle(.secondary) }
+            if visible.isEmpty && !status.files.isEmpty { Text("No matching files").foregroundStyle(.secondary) }
         }
         .listStyle(.plain)
         .overlay {
@@ -206,8 +233,23 @@ struct RepositoryView: View {
                 Spacer()
                 Button(select ? "Select All" : "Deselect All") { perform(action, status) }
                     .buttonStyle(.borderless).disabled(busy)
+                discardButton(status, indices: indices)
+                    .labelStyle(.iconOnly).buttonStyle(.borderless)
             }
             .font(.subheadline)
+        }
+    }
+
+    @ViewBuilder
+    private func discardButton(_ status: Status, indices: [Int]) -> some View {
+        if !showingCommit, let selection = DiscardReview(status, visible: indices) {
+            Button(role: selection.restoring ? nil : .destructive) {
+                discardReview = selection
+            } label: {
+                Label(selection.restoring ? "Restore File" : "Discard Changes…",
+                      systemImage: "arrow.uturn.backward")
+            }
+            .disabled(busy)
         }
     }
 

@@ -3,15 +3,29 @@ import VisionKit
 import Vision
 import AVFoundation
 
+#if !os(iOS) || targetEnvironment(macCatalyst)
+#error("XcodeRunnerMobile requires an iPhone or iPad destination.")
+#endif
+
 @main
 struct MobileApp: App {
     @State private var pairing = MobilePairing()
     @Environment(\.scenePhase) private var phase
 
+    private var supportsDevice: Bool {
+        let process = ProcessInfo.processInfo
+        if process.isiOSAppOnMac { return false }
+        if #available(iOS 26.1, *), process.isiOSAppOnVision { return false }
+        return true
+    }
+
     var body: some Scene {
         WindowGroup {
             NavigationStack {
-                if !pairing.restored {
+                if !supportsDevice {
+                    ContentUnavailableView("Requires iPhone or iPad", systemImage: "iphone.and.ipad",
+                                           description: Text("Use XcodeRunner on your Mac."))
+                } else if !pairing.restored {
                     if let error = pairing.error {
                         ContentUnavailableView {
                             Label("Pairing unavailable", systemImage: "key")
@@ -38,7 +52,7 @@ struct MobileApp: App {
                 }
             }
             .id(pairing.link?.name)
-            .task(id: phase) { if phase == .active { pairing.restore() } }
+            .task(id: phase) { if supportsDevice && phase == .active { pairing.restore() } }
             .alert("Couldn’t forget Mac", isPresented: Binding(
                 get: { pairing.restored && pairing.error != nil },
                 set: { if !$0 { pairing.error = nil } }

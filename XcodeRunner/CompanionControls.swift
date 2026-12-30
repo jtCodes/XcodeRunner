@@ -14,7 +14,7 @@ struct CompanionSharingControl: View {
         if let error = host.error { return error }
         if shared { return "Stop sharing \(project.name) with paired devices" }
         if !available { return "Git unavailable for \(project.name)" }
-        return "Share \(project.name) with paired devices" + (host.writable ? " (Git changes enabled)" : " (review only)")
+        return "Share \(project.name) with paired devices" + (host.writable ? " (device runs and Git changes)" : " (device runs and Git review)")
     }
 
     var body: some View {
@@ -38,6 +38,16 @@ struct CompanionSharingControl: View {
             Menu {
                 if let error = host.error { Text(error) }
                 if host.sharing {
+                    if shared {
+                        Toggle("Allow Device Runs for \(project.name)", isOn: Binding(
+                            get: { host.runAccess[project.id] != nil },
+                            set: { host.allowRuns($0, for: project.id) }
+                        ))
+                        Toggle("Allow TestFlight Uploads for \(project.name)", isOn: Binding(
+                            get: { host.runAccess[project.id]?.uploadsEnabled == true },
+                            set: { host.allowUploads($0, for: project.id) }
+                        )).disabled(host.runAccess[project.id] == nil)
+                    }
                     Toggle("Allow Git changes for all shared projects", isOn: $host.writable)
                     Divider()
                     Button("Stop Sharing All", role: .destructive) { host.stop() }
@@ -99,7 +109,7 @@ struct CompanionWindow: View {
                     Text("Sharing stays on when you close this window.").font(.caption).foregroundStyle(.secondary)
                 }
             } else {
-                Text("All paired devices can access uncommitted files in selected projects and their full repository history. Sharing continues when you close this window.")
+                Text("Paired devices can review uncommitted files and repository history, and run shared projects on your Mac’s physical iPhones and iPads. Sharing continues when you close this window.")
                     .foregroundStyle(.secondary)
                 projectList
                 permissions
@@ -140,13 +150,28 @@ struct CompanionWindow: View {
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                 }
             }.disabled(store.gitSnapshots[id] == nil && host.roots[id] == nil)
-        }.frame(height: host.sharing ? 100 : 155)
+            if host.roots[id] != nil {
+                Toggle("Allow Device Runs", isOn: Binding(
+                    get: { host.runAccess[id] != nil },
+                    set: { host.allowRuns($0, for: id) }
+                ))
+                .padding(.leading, 22)
+                .help("Let paired devices see physical iPhones and iPads and build, install, launch or stop this project.")
+                Toggle("Allow TestFlight Uploads", isOn: Binding(
+                    get: { host.runAccess[id]?.uploadsEnabled == true },
+                    set: { host.allowUploads($0, for: id) }
+                ))
+                .disabled(host.runAccess[id] == nil)
+                .padding(.leading, 22)
+                .help("Let paired devices upload this project to App Store Connect using this Mac’s signing settings.")
+            }
+        }.frame(height: host.sharing ? 132 : 155)
     }
 
     private var permissions: some View {
         VStack(alignment: .leading, spacing: 5) {
             Toggle("Allow Git changes", isOn: $host.writable)
-            Text("Let all paired devices stage, commit, switch branches and sync using your Mac’s Git credentials.")
+            Text("Let all paired devices stage or discard changes, commit, switch branches and sync using your Mac’s Git credentials.")
                 .font(.callout).foregroundStyle(.secondary)
         }
     }

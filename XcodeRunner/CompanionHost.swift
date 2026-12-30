@@ -17,6 +17,7 @@ final class CompanionHost: ObservableObject {
         didSet { if writable != oldValue { permissionID = UUID() } }
     }
     private var permissionID = UUID()
+    @Published private(set) var runAccess: [UUID: CompanionRuns] = [:]
     private let storage: any PairingStorage
     private let makeListener: (CompanionLink) throws -> NWListener
     private var session: CompanionPairing?
@@ -41,14 +42,58 @@ final class CompanionHost: ObservableObject {
 
     func share(_ id: UUID, store: any CompanionStore) {
         guard roots[id] == nil, let root = store.gitSnapshots[id]?.repository else { return }
-        if sharing { roots[id] = root }
-        else { start(store: store, roots: [id: root]) }
+        if sharing {
+            roots[id] = root
+            runAccess[id] = CompanionRuns()
+        } else { start(store: store, roots: [id: root]) }
     }
 
     func unshare(_ id: UUID) {
         guard roots[id] != nil else { return }
+        runAccess[id] = nil
         if roots.count == 1 { stop() }
         else { roots[id] = nil }
+    }
+
+    func allowRuns(_ enabled: Bool, for id: UUID) {
+        guard roots[id] != nil else { return }
+        runAccess[id] = enabled ? CompanionRuns() : nil
+    }
+
+    func allowUploads(_ enabled: Bool, for id: UUID) {
+        guard let access = runAccess[id] else { return }
+        objectWillChange.send()
+        access.allowUploads(enabled)
+    }
+
+    private func runReply(_ action: CompanionRequest.RunAction, request: CompanionRequest,
+                          store: any CompanionStore) async throws -> CompanionReply {
+        guard let id = request.project, let root = roots[id],
+              store.gitSnapshots[id]?.repository == root else { throw CompanionGit.Failure.unavailable }
+        guard let access = runAccess[id], let runner = store as? any CompanionRunStore else {
+            return CompanionReply(error: "On your Mac, open the arrow beside the iPhone icon for this project and enable Allow Device Runs.")
+        }
+        if action == .status && request.rescan == true { await runner.refreshCompanionDevices() }
+        guard runAccess[id] === access, roots[id] == root, store.gitSnapshots[id]?.repository == root,
+              let project = store.sortedProjects.first(where: { $0.id == id }) else {
+            throw CompanionGit.Failure.unavailable
+        }
+        if action == .reviewUpload {
+            guard access.uploadsEnabled, runner.canArchive(project) else {
+                return CompanionReply(error: "Enable TestFlight uploads for this project on the Mac and wait for the build queue to clear.")
+            }
+            let revision = store.gitRevisions[id]
+            let plan: TestFlightPlan
+            do { plan = try await runner.prepareUpload(project) }
+            catch { return CompanionReply(error: "Check the scheme, signing team and TestFlight settings on the Mac.") }
+            guard runAccess[id] === access, roots[id] == root, store.gitSnapshots[id]?.repository == root,
+                  store.gitRevisions[id] == revision, let current = store.sortedProjects.first(where: { $0.id == id }),
+                  current.scheme == project.scheme, current.testFlight == project.testFlight else {
+                throw CompanionGit.Failure.stale
+            }
+            return access.review(plan, expected: request.revision, project: current, store: runner)
+        }
+        return access.reply(action, expected: request.revision, project: project, store: runner)
     }
 
     func start(store: any CompanionStore, roots: [UUID: String]) {
@@ -58,10 +103,14 @@ final class CompanionHost: ObservableObject {
             self.session = session
             paired = session.paired
             self.roots = roots
+            runAccess = roots.mapValues { _ in CompanionRuns() }
             error = nil
             listener = try listen(session.link, session: session) { [weak self, weak store] request in
                 guard let self, let store, self.session === session else { return nil }
                 self.lastContact = Date()
+                if case .deviceRun(let action) = request.action {
+                    return try await self.runReply(action, request: request, store: store)
+                }
                 let permissionID = self.permissionID
                 let result = try await store.companionReply(request, roots: self.roots, writable: self.writable) {
                     self.session === session && self.permissionID == permissionID
@@ -175,6 +224,7 @@ final class CompanionHost: ObservableObject {
         for connection in connections.values { connection.cancel() }
         connections.removeAll()
         roots = [:]
+        runAccess.removeAll()
         writable = false
         ready = false
         lastContact = nil

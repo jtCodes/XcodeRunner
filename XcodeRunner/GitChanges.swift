@@ -5,6 +5,7 @@ enum GitChanges {
     struct Snapshot: Sendable {
         let id = UUID()
         let changes: [FileChange]
+        let root: String
         let repository: String
         let gitDirectory: String
         let branch: String
@@ -68,7 +69,7 @@ enum GitChanges {
         let fingerprint = try await Task.detached(priority: .utility) {
             try fingerprint(repository: repository, indexDigest: digest, status: output, head: head, changes: finalChanges)
         }.value
-        return Snapshot(changes: changes, repository: repository, gitDirectory: directory, branch: branch,
+        return Snapshot(changes: changes, root: root, repository: repository, gitDirectory: directory, branch: branch,
                         localBranch: symbolicBranch, head: head == "unborn" ? nil : head.trimmingCharacters(in: .newlines),
                         indexDigest: digest, fingerprint: fingerprint)
     }

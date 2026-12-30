@@ -35,7 +35,8 @@ struct CompanionLink: Sendable {
         sec_protocol_options_set_tls_tickets_enabled(options, false)
         sec_protocol_options_set_tls_resumption_enabled(options, false)
         sec_protocol_options_add_pre_shared_key(options, secret as __DispatchData, identity as __DispatchData)
-        sec_protocol_options_append_tls_ciphersuite(options, tls_ciphersuite_t(rawValue: TLS_PSK_WITH_AES_128_GCM_SHA256)!)
+        let suiteID = tls_ciphersuite_t.RawValue(TLS_PSK_WITH_AES_128_GCM_SHA256)
+        sec_protocol_options_append_tls_ciphersuite(options, tls_ciphersuite_t(rawValue: suiteID)!)
         let params = NWParameters(tls: tls, tcp: NWProtocolTCP.Options())
         params.prohibitedInterfaceTypes = [.cellular]
         return params

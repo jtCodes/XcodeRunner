@@ -5,6 +5,7 @@ struct ContentView: View {
     @EnvironmentObject private var store: RunnerStore
     @State private var reviewChange: FileChange?
     @State private var showDestinations = false
+    @State private var versionRefresh = UUID()
     @State private var toolbarWidths = ToolbarWidths(available: 660)
     @State private var selectedProjectIDs: Set<UUID> = []
     @State private var scrollerStyle = NSScroller.preferredScrollerStyle
@@ -89,6 +90,9 @@ struct ContentView: View {
             }
         }
         .onChange(of: store.selection) { _, _ in reviewChange = nil }
+        .sheet(item: $store.pendingUpload) { project in
+            TestFlightUploadView(store: store, project: project, versionRefresh: $versionRefresh)
+        }
         .sheet(item: $store.pendingImport) { review in
             ProjectImportReviewView(review: review, cancel: store.cancelImportReview, confirm: store.confirmImport)
                 .interactiveDismissDisabled()
@@ -269,7 +273,7 @@ struct ContentView: View {
         let configuration = project.configuration.isEmpty ? "Choose configuration" : project.configuration
         let settings = "\(scheme) · \(configuration)"
         return HStack(spacing: 0) {
-            ProjectVersionView(project: project)
+            ProjectVersionView(project: project, refresh: $versionRefresh)
                 .id(project.id)
                 .disabled(locked)
             Divider().frame(height: 16)
