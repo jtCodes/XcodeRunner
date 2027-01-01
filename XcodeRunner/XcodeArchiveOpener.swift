@@ -105,12 +105,7 @@ enum XcodeArchiveOpener {
         guard archive.pathExtension == "xcarchive", FileManager.default.fileExists(atPath: archive.appendingPathComponent("Info.plist").path) else {
             throw RunnerError.message("The saved Xcode archive is missing or invalid: \(archive.path)")
         }
-        let developer: String
-        if let override = ProcessInfo.processInfo.environment["DEVELOPER_DIR"], !override.isEmpty { developer = override }
-        else {
-            developer = try await CommandRunner().run("/usr/bin/xcode-select", ["-p"], mergeStandardError: false)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        let developer = try await CommandRunner.developerDirectory()
         let application = try XcodeLaunchPolicy.application(developerDirectory: developer)
         guard Bundle(url: application)?.bundleIdentifier == "com.apple.dt.Xcode" else {
             throw RunnerError.message("The selected developer directory does not belong to Xcode: \(developer)")

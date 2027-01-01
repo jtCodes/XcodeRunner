@@ -210,7 +210,7 @@ struct ContentView: View {
         VStack(spacing: 18) {
             Image(systemName: "hammer").font(.system(size: 48, weight: .light)).foregroundStyle(.tint)
             Text("From changes to your iPhone.").font(.largeTitle.bold())
-            Text("Add your projects, choose a device, and run.\nXcode can stay closed.")
+            Text("Run your app once in Xcode.\nThen add it here for future runs.")
                 .multilineTextAlignment(.center).foregroundStyle(.secondary)
             Button("Add Your First Project", systemImage: "plus") { store.addProject() }
                 .buttonStyle(.borderedProminent).controlSize(.large).disabled(store.importing)
@@ -227,13 +227,33 @@ struct ContentView: View {
             VStack(spacing: 0) {
                 GitPanel(store: store, project: project, reviewChange: $reviewChange,
                          contentWidth: max(0, geometry.size.width - gutter)) {
-                    RunStatusView(status: status,
+                    RunStatusView(status: status, discoveryStarted: store.discoveryStarted[project.id],
                         stats: status == .running ? store.consoles[project.id]?.stats : nil,
                         progress: status.showsProgress ? store.buildProgress[project.id] : nil,
                         lastSuccess: project.lastSuccess,
                         queuePosition: store.queue.firstIndex(of: project.id).map { $0 + 1 },
                         firstError: status == .failed ? store.diagnostics[project.id]?.first { $0.severity == .error } : nil,
                         showOutput: { store.showOutput(project.id, $0) })
+                    if status == .discoveryFailed || status == .failed, let advice = store.setupAdvice[project.id] {
+                        Label(advice, systemImage: "wrench.and.screwdriver")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    }
+                    if status == .discoveryFailed || (status == .needsScheme && project.schemes.isEmpty) {
+                        Text("Run the app once in Xcode, then return here and refresh schemes.")
+                            .font(.callout).fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            Button("Open in Xcode") {
+                                Task {
+                                    do {
+                                        _ = try await CommandRunner().run("/usr/bin/xcrun", ["xed", project.containerPath], timeout: 30)
+                                    } catch { store.message = error.localizedDescription }
+                                }
+                            }
+                            Button("Refresh Schemes") { Task { await store.refreshSchemes(project.id) } }
+                                .disabled(store.discovering.contains(project.id))
+                            Button("Build Output") { store.showOutput(project.id, .build) }
+                        }
+                    }
                     deviceNotice
                 }
                 ProjectOutputView(store: store, projectID: project.id, width: geometry.size.width,
@@ -405,7 +425,7 @@ struct ContentView: View {
 
     @ViewBuilder private var deviceNotice: some View {
         if let message = store.deviceMessage {
-            DisclosureGroup("Device discovery needs attention") {
+            DisclosureGroup(SetupIssue.identify(message)?.advice ?? "Device discovery needs attention") {
                 Text(message).font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
             }.font(.caption)
         } else if store.destinations.isEmpty && !store.loadingDevices {

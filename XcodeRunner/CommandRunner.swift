@@ -40,11 +40,33 @@ final class CommandRunner: @unchecked Sendable {
         }
     }
 
+    // Keep tool selection local to the child process. Never switch the system toolchain.
+    static func developerDirectory(selected: String, executable: (String) -> Bool) throws -> String {
+        let standard = "/Applications/Xcode.app/Contents/Developer"
+        for path in [selected, standard] where !path.isEmpty && executable(path + "/usr/bin/xcodebuild") {
+            return path
+        }
+        throw RunnerError.message("Full Xcode is required. Install Xcode in Applications or select its developer directory with xcode-select.")
+    }
+
+    static func developerDirectory() async throws -> String {
+        if let override = ProcessInfo.processInfo.environment["DEVELOPER_DIR"], !override.isEmpty {
+            return override
+        }
+        let selected = try? await CommandRunner().run("/usr/bin/xcode-select", ["-p"], mergeStandardError: false)
+        return try developerDirectory(selected: selected?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "",
+                                      executable: FileManager.default.isExecutableFile(atPath:))
+    }
+
     func run(_ executable: String, _ arguments: [String], directory: String? = nil,
              timeout: TimeInterval? = 120, environment overrides: [String: String] = [:],
              usePTY: Bool = false, captureLimit: Int = 16_000_000, mergeStandardError: Bool = true,
              output: @escaping @Sendable (String) -> Void = { _ in }) async throws -> String {
-        try await Task.detached { [self] in
+        var variables = overrides
+        if ["/usr/bin/xcodebuild", "/usr/bin/xcrun"].contains(executable), variables["DEVELOPER_DIR"] == nil {
+            variables["DEVELOPER_DIR"] = try await Self.developerDirectory()
+        }
+        return try await Task.detached { [self, variables] in
             let child = Process()
             child.executableURL = URL(fileURLWithPath: executable)
             child.arguments = arguments
@@ -52,7 +74,7 @@ final class CommandRunner: @unchecked Sendable {
             var environment = ProcessInfo.processInfo.environment
             environment["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
             environment["NSUnbufferedIO"] = "YES"
-            environment.merge(overrides) { _, new in new }
+            environment.merge(variables) { _, new in new }
             child.environment = environment
             let pipe = Pipe()
             let errorPipe = Pipe()

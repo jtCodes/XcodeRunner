@@ -40,6 +40,18 @@ struct RegressionChecks {
         try require(selected.path == "/Applications/Xcode Beta.app", "Archive handoff targets the selected Xcode installation rather than an app name")
         let selectedApp = try XcodeLaunchPolicy.application(developerDirectory: "/Applications/Xcode Beta.app")
         try require(selectedApp == selected, "DEVELOPER_DIR also accepts an Xcode app path")
+        let standard = "/Applications/Xcode.app/Contents/Developer"
+        let beta = "/Applications/Xcode Beta.app/Contents/Developer"
+        let fallback = try CommandRunner.developerDirectory(selected: "/Library/Developer/CommandLineTools") {
+            $0 == standard + "/usr/bin/xcodebuild"
+        }
+        try require(fallback == standard, "Use full Xcode when only Command Line Tools are selected")
+        let preferred = try CommandRunner.developerDirectory(selected: beta) { _ in true }
+        try require(preferred == beta, "Respect a selected full Xcode")
+        var missingXcode = false
+        do { _ = try CommandRunner.developerDirectory(selected: "") { _ in false } }
+        catch { missingXcode = true }
+        try require(missingXcode, "Report a missing Xcode installation")
         var toolsRejected = false
         do { _ = try XcodeLaunchPolicy.application(developerDirectory: "/Library/Developer/CommandLineTools") }
         catch { toolsRejected = true }
@@ -181,6 +193,36 @@ struct RegressionChecks {
     }
 
     static func main() async throws {
+        let failures: [(String, SetupIssue)] = [
+            ("xcode-select: error: active developer directory '/Library/Developer/CommandLineTools' is a command line tools instance", .xcode),
+            ("You have not agreed to the Xcode and Apple SDKs license.", .license),
+            ("Please run xcodebuild -runFirstLaunch", .components),
+            ("iOS 27.0 is not installed. Download the platform.", .platform),
+            ("Unable to open base configuration reference file '/Demo/Pods/Target Support Files/App/App.xcconfig'", .pods),
+            ("xcodebuild: error: Could not resolve package dependencies:", .packages),
+            ("Could not resolve package dependencies:\nlocal binary target 'MPVKit' at '/Demo/Artifacts/MPVKit.xcframework' does not contain a binary artifact.", .localBinary("MPVKit")),
+            ("Signing for App requires a development team.", .team),
+            ("No profiles for 'example.app' were found", .signing),
+            ("Developer Mode is disabled", .developerMode)
+        ]
+        for (output, issue) in failures {
+            try require(SetupIssue.identify(output) == issue, "Identify prerequisite: " + output)
+        }
+        try require(SetupIssue.identify("App.swift:2: error: cannot find 'team' in scope") == nil, "Preserve unrelated compiler errors")
+        let stopped = CommandRunner()
+        stopped.cancel()
+        let valid = TrackedProject(containerPath: URL(fileURLWithPath: "XcodeRunner.xcodeproj").path, rootPath: FileManager.default.currentDirectoryPath)
+        do {
+            _ = try await XcodeTools.schemes(for: valid, runner: stopped)
+            throw RunnerError.message("Cancelled scheme discovery continued")
+        } catch is CancellationError {}
+        let missing = TrackedProject(containerPath: "/tmp/" + UUID().uuidString + ".xcodeproj", rootPath: "/tmp")
+        do {
+            _ = try await XcodeTools.schemes(for: missing)
+            throw RunnerError.message("Unexpected scheme discovery success")
+        } catch {
+            try require(error.localizedDescription.contains("import its new location"), "Explain missing project before invoking Xcode")
+        }
         try await archiveHandoffChecks()
         let root = FileManager.default.temporaryDirectory.appendingPathComponent("XcodeRunner-check-" + UUID().uuidString)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)

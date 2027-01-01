@@ -37,6 +37,9 @@ final class RunnerStore: ObservableObject, CompanionStore {
     private var queueRevision = UUID()
     private var physicalDiscoveryFailed = false
     @Published var loadingDevices = false
+    @Published private(set) var setupAdvice: [UUID: String] = [:]
+    private var discoveryCommands: [UUID: CommandRunner] = [:]
+    @Published private(set) var discoveryStarted: [UUID: Date] = [:]
     @Published var discovering: Set<UUID> = []
     @Published var recommendedSchemes: [UUID: String] = [:]
     @Published var message: String?
@@ -103,7 +106,7 @@ final class RunnerStore: ObservableObject, CompanionStore {
         guard !importing else { return }
         let panel = NSOpenPanel()
         panel.title = "Add projects or a folder"
-        panel.message = "Choose a folder to scan for Xcode projects, or select a single workspace/project. You can review multiple projects before importing."
+        panel.message = "Run your app once in Xcode first. Then choose its workspace, project, or a folder to scan."
         panel.canChooseFiles = true; panel.canChooseDirectories = true
         panel.allowsMultipleSelection = false
         guard panel.runModal() == .OK, let url = panel.url else { return }
@@ -159,7 +162,7 @@ final class RunnerStore: ObservableObject, CompanionStore {
         if let existing = projects.first(where: { $0.containerPath == url.path }) { selection = existing.id; return existing.id }
         let project = TrackedProject(containerPath: url.path, rootPath: url.deletingLastPathComponent().path)
         projects.append(project); selection = project.id; save(); watch(project); scan(project.id)
-        if discoverSchemes { Task { await refreshSchemes(project.id) } }
+        if discoverSchemes { Task { await refreshSchemes(project.id, reportErrors: false) } }
         return project.id
     }
     func removableProjectIDs(from ids: Set<UUID>) -> Set<UUID> {
@@ -170,6 +173,8 @@ final class RunnerStore: ObservableObject, CompanionStore {
         let removable = removableProjectIDs(from: ids)
         guard !removable.isEmpty else { return }
         for id in removable {
+            discoveryCommands[id]?.cancel()
+            setupAdvice[id] = nil
             companion.unshare(id)
             consoles[id]?.stop(); consoles[id] = nil
             consoleStateObservers[id] = nil; appStates[id] = nil
@@ -275,23 +280,38 @@ final class RunnerStore: ObservableObject, CompanionStore {
 
     func refreshSchemes(_ id: UUID, reportErrors: Bool = true) async {
         guard let project = projects.first(where: { $0.id == id }), !discovering.contains(id) else { return }
+        let runner = CommandRunner()
+        discoveryCommands[id] = runner
+        discoveryStarted[id] = Date()
         discovering.insert(id)
-        defer { discovering.remove(id) }
+        defer {
+            discoveryCommands[id] = nil
+            discoveryStarted[id] = nil
+            discovering.remove(id)
+        }
         do {
-            let result = try await XcodeTools.schemes(for: project)
+            let result = try await XcodeTools.schemes(for: project, runner: runner)
             guard projects.contains(where: { $0.id == id }) else { return }
             recommendedSchemes[id] = result.recommended
-            if statuses[id] == .discoveryFailed { statuses[id] = nil }
+            if statuses[id] == .discoveryFailed { statuses[id] = nil; setupAdvice[id] = nil }
             update(id) {
                 $0.schemes = result.schemes; $0.configurations = result.configurations
                 if !result.schemes.contains($0.scheme) { $0.scheme = result.recommended ?? "" }
                 if !result.configurations.contains($0.configuration) { $0.configuration = result.configurations.first ?? "Debug" }
             }
+        } catch is CancellationError {
+            guard projects.contains(where: { $0.id == id }) else { return }
+            append("Scheme discovery cancelled. Choose Refresh Schemes to retry.\n", to: id)
         } catch {
             guard projects.contains(where: { $0.id == id }) else { return }
             statuses[id] = .discoveryFailed
-            append(error.localizedDescription + "\n", to: id)
-            if reportErrors { message = error.localizedDescription }
+            let detail = error.localizedDescription
+            let lines = detail.components(separatedBy: .newlines)
+            let summary = lines.first { $0.localizedCaseInsensitiveContains("error:") }
+                ?? lines.first { !$0.isEmpty && !$0.contains("exited with status") }
+            setupAdvice[id] = SetupIssue.identify(detail)?.advice ?? summary.map { String($0.prefix(240)) }
+            append(detail + "\n", to: id)
+            if reportErrors { showOutput(id, .build) }
         }
     }
     func refreshDevices() async {
@@ -307,7 +327,10 @@ final class RunnerStore: ObservableObject, CompanionStore {
         catch { physicalDiscoveryFailed = true; errors.append("iPhone discovery: \(error.localizedDescription)") }
         do { found += try await simulated } catch { errors.append("Simulator discovery: \(error.localizedDescription)") }
         destinations = RunDestination.ordered(found)
-        if !errors.isEmpty { deviceMessage = errors.joined(separator: "\n") }
+        if !errors.isEmpty {
+            let detail = errors.joined(separator: "\n")
+            deviceMessage = (SetupIssue.identify(detail).map { $0.advice + "\n" } ?? "") + detail
+        }
     }
     private func readiness(_ project: TrackedProject) -> RunStatus {
         if discovering.contains(project.id) { return .discovering }
@@ -320,6 +343,7 @@ final class RunnerStore: ObservableObject, CompanionStore {
         return .ready
     }
     func status(for project: TrackedProject) -> RunStatus {
+        if discoveryCommands[project.id] != nil { return .discovering }
         if queue.contains(project.id) { return .queued }
         guard let result = statuses[project.id] else { return readiness(project) }
         guard let state = appState(for: project) else { return result }
@@ -392,6 +416,7 @@ final class RunnerStore: ObservableObject, CompanionStore {
         start(project, launchOnly: true)
     }
     enum StopAction: String {
+        case discovery = "Stop Scheme Discovery"
         case cancel = "Stop Current Operation"
         case unqueue = "Remove from Queue"
         case terminate = "Stop App"
@@ -399,12 +424,14 @@ final class RunnerStore: ObservableObject, CompanionStore {
 
     func stopAction(for project: TrackedProject) -> StopAction? {
         if activeID == project.id { return cancelRequested ? nil : .cancel }
+        if discoveryCommands[project.id] != nil { return .discovery }
         if queue.contains(project.id) { return .unqueue }
         return appState(for: project) == .running ? .terminate : nil
     }
 
     func stop(_ project: TrackedProject) {
         switch stopAction(for: project) {
+        case .discovery: discoveryCommands[project.id]?.cancel()
         case .cancel: cancelActiveOperation()
         case .unqueue: unqueue(project.id)
         case .terminate:
@@ -415,6 +442,7 @@ final class RunnerStore: ObservableObject, CompanionStore {
     }
 
     func shutdown() {
+        for runner in discoveryCommands.values { runner.cancel() }
         companion.stop()
         queue.removeAll()
         cancelActiveOperation()
@@ -444,6 +472,7 @@ final class RunnerStore: ObservableObject, CompanionStore {
             phase: archiving ? .building : launchOnly ? .launching : .preparing,
             activity: upload != nil ? "Preparing TestFlight archive" : archiving ? "Reading archive version" : launchOnly ? "Preparing launch" : "Reading Git changes",
             launchOnly: launchOnly, archiving: archiving, testFlight: upload != nil, target: target, reportTarget: reportTarget)
+        setupAdvice[project.id] = nil
         diagnostics[project.id] = []
         logs[project.id] = ConsoleLog()
         append("\(project.name) · \(project.scheme) · \(upload?.settings.configuration ?? project.configuration)\n\(Date().formatted())\n\n", to: project.id)
@@ -640,6 +669,8 @@ final class RunnerStore: ObservableObject, CompanionStore {
             issues.append(BuildDiagnostic(severity: .error, message: String(error.localizedDescription.prefix(4000))))
         }
         diagnostics[projectID] = issues
+        let errors = issues.filter { $0.severity == .error }.map(\.message)
+        setupAdvice[projectID] = SetupIssue.identify((errors + [error.localizedDescription]).joined(separator: "\n"))?.advice
         // Deployment failures may arrive after the compiler stream has closed.
         buildProgress[projectID]?.errors = issues.filter { $0.severity == .error }.count
         buildProgress[projectID]?.warnings = issues.filter { $0.severity == .warning }.count
@@ -738,13 +769,7 @@ final class RunnerStore: ObservableObject, CompanionStore {
             _ = try await execute(runner, "/usr/bin/xcrun", ["simctl", "boot", destination.id], project: project, timeout: 60)
         }
         _ = try await execute(runner, "/usr/bin/xcrun", ["simctl", "bootstatus", destination.id, "-b"], project: project, timeout: 180)
-        let developer = ProcessInfo.processInfo.environment["DEVELOPER_DIR"]
-        let selectedDeveloper: String
-        if let developer, !developer.isEmpty { selectedDeveloper = developer }
-        else {
-            selectedDeveloper = try await runner.run("/usr/bin/xcode-select", ["-p"], mergeStandardError: false)
-                .trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        let selectedDeveloper = try await CommandRunner.developerDirectory()
         let xcode = try XcodeLaunchPolicy.application(developerDirectory: selectedDeveloper)
         let candidates = ["Contents/Applications/DeviceHub.app", "Contents/Developer/Applications/Simulator.app"]
         guard let application = candidates.map({ xcode.appendingPathComponent($0) })
@@ -796,7 +821,7 @@ extension RunnerStore: CompanionRunStore {
         else { issue = nil }
         return .init(operation: queued ? queueRevision : runIDs[id], status: status(for: project),
                      busy: activeID == id || queued || appState(for: project) == .stopping,
-                     stopLabel: archiving ? nil : stopAction(for: project)?.rawValue,
+                     stopLabel: archiving || discoveryCommands[id] != nil ? nil : stopAction(for: project)?.rawValue,
                      canRun: !loadingDevices && canRun(project),
                      canLaunch: !loadingDevices && activeID == nil && canLaunch(project),
                      warnings: progress?.warnings ?? 0, errors: progress?.errors ?? 0, message: issue)

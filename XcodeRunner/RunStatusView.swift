@@ -73,6 +73,7 @@ struct RunStatusView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ScaledMetric(relativeTo: .caption2) private var timerWidth: CGFloat = 80
     let status: RunStatus
+    let discoveryStarted: Date?
     var stats: AppStatsFeed?
     let progress: BuildProgress?
     let lastSuccess: Date?
@@ -94,7 +95,7 @@ struct RunStatusView: View {
     var body: some View {
         VStack(spacing: 14) {
             // Keep the same panel alive across idle, active and finished states.
-            let paused = progress == nil || progress?.finishedAt != nil
+            let paused = discoveryStarted == nil && (progress == nil || progress?.finishedAt != nil)
             TimelineView(.animation(minimumInterval: 1, paused: paused)) { context in
                 panel(at: context.date)
             }
@@ -115,8 +116,9 @@ struct RunStatusView: View {
         case .needsScheme: return "Choose a scheme from the toolbar menu beside the version."
         case .needsConfiguration: return "Choose a configuration from the toolbar menu beside the version."
         case .needsDestination, .unavailable: return "Select an available device or simulator in the toolbar."
-        case .discovering, .findingDevices: return "Checking available run settings…"
-        case .discoveryFailed: return "Check Build Output and refresh schemes from the project menu."
+        case .discovering: return "Xcode may download Swift packages on first import."
+        case .findingDevices: return "Checking available devices…"
+        case .discoveryFailed: return "Check Build Output for details."
         case .stopping: return "Cancelling the current operation…"
         case .failed:
             if let firstError {
@@ -175,16 +177,16 @@ struct RunStatusView: View {
     private func timer(at date: Date) -> some View {
         // Keep ViewThatFits on the same layout when the timer appears or changes label.
         VStack(alignment: .trailing, spacing: 1) {
-            Text(progress?.elapsed(at: date) ?? "0:00")
+            Text(discoveryStarted.map { BuildProgress.duration(date.timeIntervalSince($0)) } ?? progress?.elapsed(at: date) ?? "0:00")
                 .font(.system(.title, design: .rounded, weight: .medium)).monospacedDigit()
             Text(status.showsAppState ? "Time to launch" : "Elapsed time")
                 .font(.caption2).foregroundStyle(.secondary)
         }
         .frame(width: timerWidth, alignment: .trailing)
         .lineLimit(1).minimumScaleFactor(0.8)
-        .opacity(progress == nil ? 0 : 1)
+        .opacity(progress == nil && discoveryStarted == nil ? 0 : 1)
         .accessibilityElement(children: .combine)
-        .accessibilityHidden(progress == nil)
+        .accessibilityHidden(progress == nil && discoveryStarted == nil)
     }
 
     private func panel(at date: Date) -> some View {
@@ -221,7 +223,13 @@ struct RunStatusView: View {
             phaseTrack
             // Reserve the action row without exposing stale counts or buttons.
             Color.clear.frame(height: 20).overlay {
-                if let progress { metrics(progress, at: date) }
+                if discoveryStarted != nil {
+                    HStack {
+                        ProgressView().controlSize(.small)
+                        Text("Press ⌘. to stop discovery.").font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                    }
+                } else if let progress { metrics(progress, at: date) }
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
