@@ -42,7 +42,7 @@ The target is macOS-only, with a macOS 14 minimum. App Sandbox is disabled becau
 
 ## Prerequisites and current scope
 
-Use Xcode’s command-line tools selection (`xcode-select -p`), accept Xcode’s license, and finish its first-launch setup. Configure the target app’s signing in Xcode and perform any initial pairing/trust steps. Physical devices need Developer Mode. XcodeRunner uses existing signing configuration; it does not automatically change profiles or pass `-allowProvisioningUpdates`.
+Accept Xcode’s license and finish its first-launch setup. XcodeRunner honors `DEVELOPER_DIR` and the selected full Xcode, falling back to `/Applications/Xcode.app` when standalone Command Line Tools are selected. This choice applies only to child processes. Configure the target app’s signing in Xcode and perform any initial pairing/trust steps. Physical devices need Developer Mode. XcodeRunner uses existing signing configuration; it does not automatically change profiles or pass `-allowProvisioningUpdates`.
 
 This version supports local iOS/iPadOS app schemes with one runnable app target, plus iOS simulators. Workspaces without a configuration list fall back to Debug/Release. Remote SSH hosts, interactive debugging, custom configurations for those workspaces, and watch/tv/vision targets are outside the current scope. Archiving is supported as described below.
 

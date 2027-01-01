@@ -57,3 +57,49 @@ struct BuildDiagnostic: Identifiable, Equatable, Sendable {
         return nil
     }
 }
+
+// Only offer setup advice for recognizable tool failures. Keep the original
+// diagnostic and source location intact for Issues and companion reports.
+enum SetupIssue: Equatable {
+    case localBinary(String)
+    case xcode, license, components, platform, pods, packages, team, signing, developerMode
+
+    static func identify(_ output: String) -> Self? {
+        let text = output.lowercased()
+        if text.contains("full xcode is required") || text.contains("is a command line tools instance")
+            || text.contains("invalid active developer path") || text.contains("invalid developer directory") { return .xcode }
+        if text.contains("xcode license") || text.contains("xcode and apple sdks license") { return .license }
+        if text.contains("xcodebuild -runfirstlaunch") || text.contains("required system content is missing") { return .components }
+        if (text.contains("ios ") && text.contains("is not installed") && text.contains("platform"))
+            || text.contains("unable to find a runtime matching")
+            || text.contains("sdk \"iphoneos\" cannot be located")
+            || text.contains("sdk \"iphonesimulator\" cannot be located") { return .platform }
+        if text.contains("sandbox is not in sync with the podfile.lock")
+            || (text.contains("pods/target support files/") && (text.contains("unable to open") || text.contains("no such file"))) { return .pods }
+        if let match = output.firstMatch(of: #/local binary target '([^'\n]+)' at '[^'\n]+' does not contain a binary artifact/#) {
+            return .localBinary(String(match.1.prefix(100)))
+        }
+        if text.contains("could not resolve package dependencies") || text.contains("missing package product")
+            || text.contains("failed to clone repository") { return .packages }
+        if text.contains("requires a development team") { return .team }
+        if (text.contains("no profiles for") && text.contains("were found"))
+            || text.contains("no signing certificate") || text.contains("requires a provisioning profile") { return .signing }
+        if text.contains("developer mode is disabled") || text.contains("developer mode must be enabled") { return .developerMode }
+        return nil
+    }
+
+    var advice: String {
+        switch self {
+        case .xcode: return "Install full Xcode in Applications or check the selected developer directory and DEVELOPER_DIR."
+        case .license: return "Review and accept the Xcode license on this Mac, then retry."
+        case .components: return "Finish Xcode’s one-time setup on this Mac to install required components."
+        case .platform: return "Install the required iOS platform or Simulator runtime in Xcode Settings → Components."
+        case .pods: return "Run pod install in the Podfile folder and use the .xcworkspace."
+        case .localBinary(let name): return "Missing or invalid local binary for \(name). Build or restore it using the project’s setup instructions, then refresh schemes."
+        case .packages: return "Check package URLs, versions, network access and private repository credentials, then retry."
+        case .team: return "Select a development team in the app target’s Signing & Capabilities settings."
+        case .signing: return "Check the target’s signing team, certificate and provisioning profile for this destination."
+        case .developerMode: return "Enable Developer Mode in Privacy & Security on the device, then reconnect it."
+        }
+    }
+}

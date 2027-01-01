@@ -10,7 +10,7 @@ A lightweight native Mac companion for developers working with Codex, Cursor, VS
 
 Try XcodeRunner if your project already builds in Xcode and you want to stay in control of AI-driven development without keeping the full IDE running. Keep more headroom for your editor and AI tools while reviewing changes and manually testing your app.
 
-Xcode still handles project setup, signing configuration, debugger sessions, and distribution. XcodeRunner uses your installed Xcode toolchain and existing project settings.
+Run your app once in Xcode to check dependencies and signing before importing it. XcodeRunner uses your installed Xcode toolchain and existing project settings.
 
 ## Why use XcodeRunner?
 
@@ -50,6 +50,8 @@ Measured with macOS `vmmap`; Xcode’s debugger alone accounted for ~2.8 GiB. Th
 To build from source, open `XcodeRunner.xcodeproj` in Xcode, choose the **XcodeRunner** scheme, **My Mac** and your signing team, then run.
 
 Build, install, and launch jobs run one at a time. Additional runs are queued. Archiving opens Xcode for the Organizer handoff.
+
+If scheme discovery fails, choose **Open in Xcode**, resolve any setup errors and run the app successfully. Return to XcodeRunner and choose **Refresh Schemes**.
 
 ## Work with Git
 

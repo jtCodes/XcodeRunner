@@ -117,8 +117,11 @@ enum XcodeTools {
         return projects
     }
 
-    static func schemes(for project: TrackedProject) async throws -> (schemes: [String], configurations: [String], recommended: String?) {
-        let text = try await CommandRunner().run("/usr/bin/xcodebuild", project.containerArguments + ["-list", "-json"], directory: project.rootPath, mergeStandardError: false)
+    static func schemes(for project: TrackedProject, runner: CommandRunner = CommandRunner()) async throws -> (schemes: [String], configurations: [String], recommended: String?) {
+        guard FileManager.default.fileExists(atPath: project.containerPath) else {
+            throw RunnerError.message("Project or workspace missing. Reconnect the drive or import its new location.\n" + project.containerPath)
+        }
+        let text = try await runner.run("/usr/bin/xcodebuild", project.containerArguments + ["-list", "-json"], directory: project.rootPath, mergeStandardError: false)
         let object: [String: Any] = try ToolJSON.decode(text, context: "scheme discovery for \(project.name)") { value in
             guard let object = value as? [String: Any], object["workspace"] != nil || object["project"] != nil else { return nil }
             return object
